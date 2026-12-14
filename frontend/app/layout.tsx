@@ -4,7 +4,7 @@ import "./globals.css";
 import { AppShell } from "@/components/layout/app-shell";
 
 export const metadata: Metadata = {
-  title: "DevFlow AI",
+  title: "GitFlow AI",
   description: "PR / Issue intelligent collaboration agent for engineering teams"
 };
 
