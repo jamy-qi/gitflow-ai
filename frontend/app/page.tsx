@@ -13,6 +13,7 @@ import {
   Cable,
   CheckCircle2,
   ChevronDown,
+  Columns2,
   Clock3,
   Database,
   FileText,
@@ -305,6 +306,7 @@ type RepoConnectResult = {
 };
 
 type ProjectConversation = {
+  clientKey?: string;
   id: string;
   repo_id: string;
   title: string;
@@ -583,7 +585,7 @@ type WorkspaceTab = (typeof workspaceTabs)[number];
 
 const DRAFT_CONVERSATION_PREFIX = "draft:";
 
-// 临时 ID 只在页面表示“新对话”，不是数据库 UUID；真正发问前通过 ensureActiveConversation 换成真实会话。
+// 临时 ID 只在页面表示“新对话”，不是数据库 UUID；真正发问前通过 beginRequest 换成真实会话。
 function makeDraftConversationId(repoId: string) {
   return `${DRAFT_CONVERSATION_PREFIX}${repoId}:${crypto.randomUUID()}`;
 }
@@ -898,12 +900,20 @@ export default function DashboardPage() {
   const [selectedRepoId, setSelectedRepoId] = useState("");  // 当前选中仓库 UUID，后续请求都围绕它
   const [conversationMap, setConversationMap] = useState<Record<string, ProjectConversation[]>>({});  // 按仓库 ID 保存各自会话，避免跨项目混合
   const [selectedConversationId, setSelectedConversationId] = useState("");  // 当前真实或 draft 会话身份
+  const [sideId, setSideId] = useState("");
+  const [paneActivity, setPaneActivity] = useState<Record<string, "busy" | "retained">>({});
+  const conversationVersions = useRef<Record<string, number>>({});
+  const currentRepoRef = useRef("");
+
+  function nextVersion(repoId: string) {
+    const version = (conversationVersions.current[repoId] ?? 0) + 1;
+    conversationVersions.current[repoId] = version;
+    return version;
+  }
   const [expandedRepoIds, setExpandedRepoIds] = useState<Record<string, boolean>>({});  // 侧栏展开状态，不是仓库业务状态
   const [issues, setIssues] = useState<Issue[]>([]);
   const [prs, setPrs] = useState<PullRequest[]>([]);
   const [runs, setRuns] = useState<WorkflowRun[]>([]);
-  const [message, setMessage] = useState("");
-  const [messages, setMessages] = useState<ChatMessage[]>([]);  // 当前页面消息投影，完整原文仍以服务端历史为准
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>("Issue");
   const [workspaceWidth, setWorkspaceWidth] = useState(420);  // 右侧工作区宽度，单位像素
   const [workspaceQuery, setWorkspaceQuery] = useState("");
@@ -944,8 +954,6 @@ export default function DashboardPage() {
   const [projectToken, setProjectToken] = useState("");
   const [addProjectStatus, setAddProjectStatus] = useState<AddProjectStatus | null>(null);
   const [connectingProject, setConnectingProject] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [planMode, setPlanMode] = useState(false);  // 先规划还是直接对话的界面模式
   const [promptStateByRepo, setPromptStateByRepo] = useState<Record<string, PromptSuggestionState>>({});
   const [loadingPromptRepoId, setLoadingPromptRepoId] = useState<string | null>(null);
   const [promptLoadingDots, setPromptLoadingDots] = useState(".");
@@ -965,21 +973,21 @@ export default function DashboardPage() {
   const [analyzingRunId, setAnalyzingRunId] = useState<string | null>(null);
   const [ciAnalysisError, setCiAnalysisError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);  // 同步请求正在进行，不等于最终同步完整
-  const skipHistoryLoadRef = useRef(false);  // 本地已衔接新会话时，跳过一次重复历史覆盖
   const preserveWorkspaceSelectionRef = useRef(false);  // 特定跳转保留选择，普通切换则重置
-  // AbortController 跨渲染保存在 ref，点击停止时取消当前读取；ref 更新不触发额外渲染。
-  const streamAbortRef = useRef<AbortController | null>(null);  // 当前浏览器流的取消句柄，跨渲染保留
-  const chatScrollRef = useRef<HTMLDivElement>(null);  // 聊天滚动容器，不参与业务数据持久化
-  const promptRowRef = useRef<HTMLDivElement>(null);
-  const promptMeasureRef = useRef<HTMLDivElement>(null);
-  const [visiblePromptCount, setVisiblePromptCount] = useState(5);  // 按实测宽度决定可显示的推荐数量
 
   const selectedRepo = useMemo(() => repos.find((repo) => repo.id === selectedRepoId) ?? repos[0], [repos, selectedRepoId]);
   const selectedRepoConversations = selectedRepo ? conversationMap[selectedRepo.id] ?? [] : [];
-  const isDraftConversation = isDraftConversationId(selectedConversationId);
-  const selectedConversation = isDraftConversation
-    ? undefined
-    : selectedRepoConversations.find((item) => item.id === selectedConversationId) ?? selectedRepoConversations[0];
+  const primary = selectedRepoConversations.find(item => item.id === selectedConversationId) ?? selectedRepoConversations[0];
+  const secondary = selectedRepoConversations.find(item => item.id === sideId && item.id !== primary?.id);
+  const isDraftConversation = isDraftConversationId(primary?.id ?? "");
+  const selectedConversation = isDraftConversation ? undefined : primary;
+
+  useEffect(() => {
+    currentRepoRef.current = selectedRepo?.id ?? "";
+    setMemoryNotes([]);
+    setTeamMembers([]);
+    setSideId("");
+  }, [selectedRepo?.id]);
   const selectedPromptState = selectedRepo ? promptStateByRepo[selectedRepo.id] : undefined;
   const selectedProjectIndexState = selectedRepo ? projectIndexByRepo[selectedRepo.id] : undefined;
   const selectedKnowledgeGraph = selectedRepo ? knowledgeGraphByRepo[selectedRepo.id] : null;
@@ -990,23 +998,17 @@ export default function DashboardPage() {
   async function loadRepos() {
     const items = await apiGet<Repository[]>("/api/repos");
     setRepos(items);
-    const pairs = await Promise.all(
-      items.map(async (repo) => [repo.id, await apiGet<ProjectConversation[]>(`/api/repos/${repo.id}/conversations`).catch(() => [])] as const)
-    );
-    const nextMap = Object.fromEntries(pairs);
-    setConversationMap(nextMap);
-    setExpandedRepoIds((current) => {
-      const firstRepoId = items[0]?.id;
-      return firstRepoId && Object.keys(current).length === 0 ? { [firstRepoId]: true } : current;
-    });
-    setSelectedRepoId((current) => current || items[0]?.id || "");
-    setSelectedConversationId((current) => current || (items[0] ? nextMap[items[0].id]?.[0]?.id ?? "" : ""));
+    setExpandedRepoIds(current => items[0] && !Object.keys(current).length ? { [items[0].id]: true } : current);
+    setSelectedRepoId(current => current || items[0]?.id || "");
+    await Promise.all(items.map(repo => loadRepoConversations(repo.id)));
   }
 
   async function loadRepoConversations(repoId: string) {
-    const conversations = await apiGet<ProjectConversation[]>(`/api/repos/${repoId}/conversations`).catch(() => []);
-    setConversationMap((items) => ({ ...items, [repoId]: conversations }));
-    return conversations;
+    const version = nextVersion(repoId);
+    const rows = await apiGet<ProjectConversation[]>(`/api/repos/${repoId}/conversations`).catch(() => null);
+    if (!rows || conversationVersions.current[repoId] !== version) return [];
+    setConversationMap(current => ({ ...current, [repoId]: mergeConversations(current[repoId], rows) }));
+    return rows;
   }
 
   // Issue/PR/CI 独立读取并行汇总；这里的 catch 回退为空仅是原页面行为，不能据空列表证明远端没有记录。
@@ -1430,6 +1432,7 @@ export default function DashboardPage() {
       apiGet<TeamMember[]>(`/api/repos/${repoId}/team-members`).catch(() => []),
       apiGet<KnowledgeItem[]>(`/api/repos/${repoId}/knowledge`).catch(() => [])
     ]);
+    if (currentRepoRef.current !== repoId) return;
     setTeamMembers(members);
     setKnowledgeItems(knowledge);
     setMemoryNotes(
@@ -1543,72 +1546,6 @@ export default function DashboardPage() {
     }
   }
 
-  function welcomeMessage(repo: Repository, conversation?: ProjectConversation): ChatMessage {
-    return {
-      id: `welcome-${repo.id}-${conversation?.id ?? "default"}`,
-      role: "assistant",
-      content: `已切换到仓库 ${repo.full_name}${conversation ? ` / ${conversation.title}` : ""}。你可以直接问我 Issue、PR、CI 或周报相关问题。`
-    };
-  }
-
-  // 读取当前仓库/会话的完整持久历史，并与反馈按消息 ID 关联。
-  // 内部向前翻页时用最早消息作 before 游标，将较早页 unshift 到数组前，维持时间顺序。
-  // 空历史显示欢迎消息；有历史则从元数据恢复工具、压缩和模型用量等面板。
-  // 这里不是只读模型近期投影，否则正式压缩后用户就再也看不到更早原文。
-  async function loadChatHistory(repo: Repository, conversation: ProjectConversation) {
-    async function loadCompleteHistory() {
-      const pageSize = 500;
-      const history: ChatHistoryMessage[] = [];  // 跨页累计的持久历史，页面取完后一次设置显示消息，避免每页覆盖前一页
-      let beforeMessageId: string | undefined;  // 初始没有“比哪条更早”的游标，首请求取最新页，后续用当前最早消息身份往前翻
-      // 聊天历史可能超过一页，持续向更早的消息翻页，直到不足一页或游标不再前进，不能只显示最新 500 条。
-      while (true) {
-        const cursor = beforeMessageId ? `&before_message_id=${beforeMessageId}` : "";
-        const page = await apiGet<ChatHistoryMessage[]>(
-          `/api/chat/history?repo_id=${repo.id}&conversation_id=${conversation.id}&limit=${pageSize}${cursor}`
-        );
-        // 接口每次返回一个较早区间，将新页放到前面，最终数组仍是从旧到新的时间线。
-        history.unshift(...page);
-        // 不足一页表示没有更多旧消息；游标不前进也会在下面退出，防止重复取同一页。
-        if (page.length < pageSize) break;
-        const nextCursor = page[0]?.id;
-        if (!nextCursor || nextCursor === beforeMessageId) break;
-        beforeMessageId = nextCursor;
-      }
-      return history;
-    }
-
-    // 历史和反馈互不依赖，可同时请求，拿齐后按消息 ID 关联；不是按返回数组索引猜对应关系。
-    const [history, feedbackRows] = await Promise.all([
-      loadCompleteHistory(),
-      apiGet<ChatFeedbackRecord[]>(`/api/chat/feedback?repo_id=${repo.id}&conversation_id=${conversation.id}&limit=200`)
-    ]);
-    if (!history.length) {
-      setMessages([welcomeMessage(repo, conversation)]);
-      return;
-    }
-    const feedbackByMessage = new Map(feedbackRows.map((item) => [item.assistant_message_id, item]));
-    setMessages(
-      history
-        .filter((item) => item.role === "user" || item.role === "assistant")
-        .map((item) => ({
-          id: item.id,
-          messageId: item.id,
-          role: item.role,
-          content: item.content,
-          route: item.route ?? undefined,
-          toolCalls: item.tool_calls ?? [],
-          traceItems: traceItemsFromAgentEvents(item.agent_events ?? []),
-          traceCollapsed: true,
-          compressionStats: item.compression_stats,
-          progressiveCompaction: item.progressive_compaction,
-          modelUsage: item.model_usage,
-          contextDiagnostics: item.context_diagnostics,
-          contextCollapsed: true,
-          responsePending: false,
-          feedback: feedbackByMessage.get(item.id)
-        }))
-    );
-  }
 
   useEffect(() => {
     loadRepos().catch(() => setRepos([]));
@@ -1635,7 +1572,6 @@ export default function DashboardPage() {
       setKnowledgeItems([]);
       setKnowledgeGraphByRepo({});
       setSelectedGraphNodeKey(null);
-      setMessages([]);
     }
   }, [selectedRepo?.id]);
 
@@ -1651,31 +1587,9 @@ export default function DashboardPage() {
   }, [loadingPrompts]);
 
   useEffect(() => {
-    if (!selectedRepo?.id) return;
-    if (isDraftConversation) return;
-    const conversations = conversationMap[selectedRepo.id] ?? [];
-    if (conversations.length === 0) {
-      loadRepoConversations(selectedRepo.id).then((items) => {
-        setSelectedConversationId((current) => (items.some((item) => item.id === current) ? current : items[0]?.id || ""));
-      });
-      return;
-    }
-    if (!conversations.some((item) => item.id === selectedConversationId)) {
-      setSelectedConversationId(conversations[0].id);
-    }
-  }, [selectedRepo?.id, conversationMap, selectedConversationId, isDraftConversation]);
+    if (primary) setSelectedConversationId(primary.id);
+  }, [primary?.id]);
 
-  useEffect(() => {
-    if (isDraftConversation) return;
-    // 刚由 draft 衔接真实会话时，本地已显示新消息；跳过这次拉历史，避免把正在流式的占位覆盖掉。
-    if (skipHistoryLoadRef.current) {
-      skipHistoryLoadRef.current = false;
-      return;
-    }
-    if (selectedRepo?.id && selectedConversation?.id) {
-      loadChatHistory(selectedRepo, selectedConversation).catch(() => setMessages([welcomeMessage(selectedRepo, selectedConversation)]));
-    }
-  }, [selectedRepo?.id, selectedConversation?.id, isDraftConversation]);
 
   useEffect(() => {
     setWorkspaceQuery("");
@@ -1699,58 +1613,6 @@ export default function DashboardPage() {
     setCollapsedGroups({});
   }, [selectedRepo?.id, workspaceTab]);
 
-  useEffect(() => {
-    const node = chatScrollRef.current;
-    if (!node) return;
-    node.scrollTo({ top: node.scrollHeight, behavior: loading ? "smooth" : "auto" });
-  }, [messages, loading]);
-
-  useEffect(() => {
-    if (promptSuggestions.length === 0) {
-      setVisiblePromptCount(5);
-      return;
-    }
-
-    function updateVisiblePromptCount() {
-      const row = promptRowRef.current;
-      const measure = promptMeasureRef.current;
-      if (!row || !measure) return;
-      const rowWidth = row.clientWidth;
-      const chips = Array.from(measure.querySelectorAll<HTMLButtonElement>("[data-prompt-chip-measure]"));
-      if (!rowWidth || chips.length === 0) return;
-
-      const gap = 8;  // 相邻按钮之间的像素间距，首个按钮前不计这段空隙
-      let usedWidth = 0;  // 本行已选推荐按钮的实际像素宽度；开始尚未放入按钮，所以为 0
-      let nextCount = 0;  // 下一次应显示的按钮个数，从 0 开始逐个试装，最后至少保留 1 个
-      // 逐个量真实按钮宽度并试装，中文长度、图标和字体不同，不能按字符数猜能摆几个。
-      for (const chip of chips) {
-        const chipWidth = Math.ceil(chip.getBoundingClientRect().width);
-        // 首项不加前置间距，后续项连同间距一起算，避免总宽度估少导致溢出。
-        const widthWithGap = chipWidth + (nextCount > 0 ? gap : 0);
-        if (nextCount === 0 || usedWidth + widthWithGap <= rowWidth) {
-          usedWidth += widthWithGap;
-          nextCount += 1;
-          continue;
-        }
-        break;
-      }
-      setVisiblePromptCount(Math.min(promptSuggestions.length, Math.max(1, nextCount)));
-    }
-
-    // 等浏览器布局后测按钮真实宽度；字符数不能可靠预测中英文、图标和字体占多少像素。
-    const frame = window.requestAnimationFrame(updateVisiblePromptCount);
-    let observer: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined" && promptRowRef.current) {
-      observer = new ResizeObserver(updateVisiblePromptCount);
-      observer.observe(promptRowRef.current);
-    }
-    window.addEventListener("resize", updateVisiblePromptCount);
-    return () => {
-      window.cancelAnimationFrame(frame);
-      observer?.disconnect();
-      window.removeEventListener("resize", updateVisiblePromptCount);
-    };
-  }, [promptSuggestions, loadingPrompts]);
 
   function startResize(event: MouseEvent<HTMLDivElement>) {
     event.preventDefault();
@@ -1777,37 +1639,54 @@ export default function DashboardPage() {
 
   async function selectProject(repo: Repository) {
     setSelectedRepoId(repo.id);
-    setExpandedRepoIds((items) => ({ ...items, [repo.id]: !items[repo.id] }));
-    const conversations = conversationMap[repo.id]?.length ? conversationMap[repo.id] : await loadRepoConversations(repo.id);
-    setSelectedConversationId((current) => (conversations.some((item) => item.id === current) ? current : conversations[0]?.id || ""));
+    setExpandedRepoIds(items => ({ ...items, [repo.id]: !items[repo.id] }));
+    if (!conversationMap[repo.id]?.length) await loadRepoConversations(repo.id);
   }
 
-  // 仓库和会话一起切换，后续拉取、发送都使用对应范围，避免拿旧会话 ID 继续对新仓库提问。
   async function selectConversation(repo: Repository, conversation: ProjectConversation) {
+    if (secondary?.id === conversation.id) setSideId(primary?.id ?? "");
     setSelectedRepoId(repo.id);
-    setExpandedRepoIds((items) => ({ ...items, [repo.id]: true }));
     setSelectedConversationId(conversation.id);
-    await apiPost(`/api/repos/${repo.id}/select`, {});
+    if (selectedRepo?.id !== repo.id) await apiPost(`/api/repos/${repo.id}/select`, {});
   }
 
-  async function addConversation(repo: Repository) {
-    setExpandedRepoIds((items) => ({ ...items, [repo.id]: true }));
+  function addConversation(repo: Repository, side = false) {
+    const draft: ProjectConversation = {
+      id: makeDraftConversationId(repo.id), repo_id: repo.id, title: "新会话", status: "draft", message_count: 0
+    };
+    setConversationMap(items => ({ ...items, [repo.id]: [draft, ...(items[repo.id] ?? [])] }));
+    setExpandedRepoIds(items => ({ ...items, [repo.id]: true }));
     setSelectedRepoId(repo.id);
-    setSelectedConversationId(makeDraftConversationId(repo.id));
-    setMessages([]);
-    setMessage("");
+    if (side) setSideId(draft.id);
+    else setSelectedConversationId(draft.id);
   }
 
-  // 删除会话后同步更新选中项和列表；这是持久化删除动作，不只是把一行从页面隐藏。
+  function attachConversation(draft: ProjectConversation, created: ProjectConversation) {
+    // 保持组件的 key 不变，创建请求结束时用户可能已切到另一个会话。
+    nextVersion(draft.repo_id);
+    setConversationMap(items => ({
+      ...items,
+      [draft.repo_id]: (items[draft.repo_id] ?? []).filter(item => item.id !== created.id)
+        .map(item => item.id === draft.id ? { ...created, clientKey: draft.id } : item)
+    }));
+    setSelectedConversationId(id => id === draft.id ? created.id : id);
+    setSideId(id => id === draft.id ? created.id : id);
+  }
+
   async function removeConversation(repo: Repository, conversation: ProjectConversation) {
-    const confirmed = window.confirm(`确定删除会话“${conversation.title}”吗？\n\n只会删除这个会话的聊天上下文，不会删除项目知识库。`);
-    if (!confirmed) return;
-    const result = await apiDelete<ConversationDeleteResult>(`/api/repos/${repo.id}/conversations/${conversation.id}`);
-    setConversationMap((items) => ({ ...items, [repo.id]: result.conversations }));
-    if (selectedConversationId === conversation.id) {
-      setSelectedRepoId(repo.id);
-      setSelectedConversationId(result.active_conversation_id);
-    }
+    if (paneActivity[paneKey(conversation)] === "busy") return;
+    const draft = isDraftConversationId(conversation.id);
+    if (!window.confirm(`确定删除会话“${conversation.title}”吗？`)) return;
+    if (!draft) await apiDelete<ConversationDeleteResult>(`/api/repos/${repo.id}/conversations/${conversation.id}`);
+    nextVersion(repo.id);
+    setConversationMap(items => ({ ...items, [repo.id]: items[repo.id].filter(item => item.id !== conversation.id) }));
+    setSideId(id => id === conversation.id ? "" : id);
+    setPaneActivity(current => {
+      const next = { ...current };
+      delete next[paneKey(conversation)];
+      return next;
+    });
+    if (!draft) await loadRepoConversations(repo.id);
   }
 
   async function addTeamMember() {
@@ -1990,6 +1869,10 @@ export default function DashboardPage() {
   }
 
   async function removeRepo(repo: Repository) {
+    if (conversationMap[repo.id]?.some(item => paneActivity[paneKey(item)] === "busy")) {
+      window.alert("该项目仍有会话在回复，请结束后再移除。");
+      return;
+    }
     const confirmed = window.confirm(`确定移除项目「${repo.full_name}」吗？\n\n这会删除本地保存的项目、Issue、PR、CI、分析结果和对话记录。`);
     if (!confirmed) return;
 
@@ -2023,7 +1906,6 @@ export default function DashboardPage() {
       setIssues([]);
       setPrs([]);
       setRuns([]);
-      setMessages([]);
     }
   }
 
@@ -2033,418 +1915,6 @@ export default function DashboardPage() {
     await loadPromptSuggestions(selectedRepo.id, exclude);
   }
 
-  // 停止浏览器侧当前流；不承诺取消已经完成的外部请求，最终事实需要回查后端运行记录。
-  function stopAgentResponse() {
-    streamAbortRef.current?.abort();
-  }
-
-  function markAssistantStopped(assistantId: string) {
-    setMessages((items) =>
-      items.map((item) => {
-        if (item.id !== assistantId) return item;
-        const content = item.content.trim() ? `${item.content.trim()}\n\n已停止响应。` : "已停止响应。";
-        return { ...item, content, responsePending: false, traceCollapsed: true };
-      })
-    );
-  }
-
-  function isAbortError(error: unknown) {
-    return error instanceof DOMException && error.name === "AbortError";
-  }
-
-  function appendAssistantTrace(assistantId: string, traceItem: ChatTraceItem) {
-    setMessages((items) =>
-      items.map((item) =>
-        item.id === assistantId
-          ? { ...item, traceItems: [...(item.traceItems ?? []), traceItem], traceCollapsed: false, responsePending: true }
-          : item
-      )
-    );
-  }
-
-  // 先定位正在更新的 assistant 消息，再用调用 ID 回填对应工具 trace 的状态与结果。
-  // 同一个工具名可以多次用不同参数调用，所以不能只按 tool_name 覆盖。
-  // 先前没看到开始事件时也需兼容结果到达，避免流式时序让整个工具记录丢失。
-  function updateAssistantToolTrace(assistantId: string, result: ChatTraceItem) {
-    setMessages((items) =>
-      items.map((item) => {
-        if (item.id !== assistantId) return item;
-        const traceItems = item.traceItems ?? [];
-        const existingIndex = result.toolUseId ? traceItems.findIndex((trace) => trace.toolUseId === result.toolUseId) : -1;
-        if (existingIndex < 0) {
-          return { ...item, traceItems: [...traceItems, result], traceCollapsed: false, responsePending: true };
-        }
-        return {
-          ...item,
-          traceCollapsed: false,
-          responsePending: true,
-          traceItems: traceItems.map((trace, index) =>
-            index === existingIndex ? { ...trace, ...result, id: trace.id } : trace
-          )
-        };
-      })
-    );
-  }
-
-  function toggleAssistantTrace(messageId: string) {
-    setMessages((items) =>
-      items.map((item) =>
-        item.id === messageId ? { ...item, traceCollapsed: !item.traceCollapsed } : item
-      )
-    );
-  }
-
-  function toggleContextDiagnostics(messageId: string) {
-    setMessages((items) =>
-      items.map((item) =>
-        item.id === messageId ? { ...item, contextCollapsed: !item.contextCollapsed } : item
-      )
-    );
-  }
-
-  function recentChatHistory() {
-    return messages
-      .filter((item) => !item.id.startsWith("welcome-") && item.content.trim())
-      .slice(-8)
-      .map((item) => ({ role: item.role, content: item.content }));
-  }
-
-  // 客户端只提交界面已有的辅助上下文；真正系统输入、工具集合和证据仍由后端校验/组装。
-  function chatRequestContext(chatHistory: Array<{ role: string; content: string }>) {
-    return {
-      time_range: "7d",
-      messages: chatHistory,
-      team_members: teamMembers.map(({ name, role, strengths, techStack }) => ({ name, role, strengths, techStack })),
-      project_memory: memoryNotes.map(({ title, content }) => ({ title, content }))
-    };
-  }
-
-  // 若当前是 draft，第一次发问时才请求后端创建真实会话，并把 ID/列表切到真实对象。
-  // 这样点了“新对话”但没发消息不会不断生成空会话记录。
-  // 后续发送使用函数返回的 activeConversation，而不能马上假设 setState 后旧闭包里的 ID 已同步改变。
-  async function ensureActiveConversation(initialMessage: string) {
-    if (!selectedRepo) return null;
-    let activeConversation = selectedConversation;
-    if (!activeConversation) {
-      activeConversation = await apiPost<ProjectConversation>(`/api/repos/${selectedRepo.id}/conversations`, {
-        title: summarizeConversationTitle(initialMessage)
-      });
-      skipHistoryLoadRef.current = true;
-      setConversationMap((items) => {
-        const existing = items[selectedRepo.id] ?? [];
-        return {
-          ...items,
-          [selectedRepo.id]: [activeConversation!, ...existing.filter((item) => item.id !== activeConversation!.id)]
-        };
-      });
-      setExpandedRepoIds((items) => ({ ...items, [selectedRepo.id]: true }));
-      setSelectedConversationId(activeConversation.id);
-    }
-    return activeConversation;
-  }
-
-  // 先验证输入并取得真实会话，再追加用户消息、建立 assistant 占位，最后发 SSE 请求。
-  // 每轮生成单独 assistantId，流式事件只更新对应消息，不把其他回答也跟着追加。
-  // delta 更新正文；tool_use/tool_result 维护工具轨迹；final 替换正文并接收 message_id 等持久信息。
-  // 浏览器主动取消与服务端执行取消不同，已有外部操作不由 AbortController 自动回滚。
-  // catch 处理实际抛出的错误/取消，finally 统一恢复交互状态；这不是实现了任意断流的事务回滚。
-  async function askAgent(text = message) {
-    const trimmedText = text.trim();
-    if (!selectedRepo || !trimmedText) return;
-    const activeConversation = await ensureActiveConversation(trimmedText);
-    if (!activeConversation) return;
-
-    const userMessage: ChatMessage = { id: crypto.randomUUID(), role: "user", content: trimmedText };
-    const assistantId = crypto.randomUUID();
-    // 先取得发送前历史，再追加本次消息，避免客户端上下文把同一用户问题重复放入两次。
-    const chatHistory = recentChatHistory();
-    setMessages((items) => [...items, userMessage]);
-    setMessage("");
-    setLoading(true);
-    const abortController = new AbortController();
-    streamAbortRef.current = abortController;
-    try {
-      setMessages((items) => [
-        ...items,
-        {
-          id: assistantId,
-          role: "assistant",
-          content: "",
-          traceCollapsed: false,
-          responsePending: true
-        }
-      ]);
-      await apiPostStream("/api/chat/stream", {
-        repo_id: selectedRepo.id,
-        conversation_id: activeConversation.id,
-        message: trimmedText,
-        context: chatRequestContext(chatHistory)
-      }, (event, rawData) => {
-        // 这是服务端明确公开的说明文本，显示为进度；不表示读取模型隐藏思维。
-        if (event === "thought") {
-          const data = rawData as { content?: string };
-          if (data.content?.trim()) {
-            appendAssistantTrace(assistantId, {
-              id: crypto.randomUUID(),
-              kind: "thinking",
-              title: "公开思路",
-              content: data.content,
-              status: "done"
-            });
-          }
-          return;
-        }
-        // 先建立运行中的工具行，结果事件用同一调用身份回填。
-        if (event === "tool_use") {
-          appendAssistantTrace(assistantId, makeToolUseTrace(rawData as ChatStreamToolUse, crypto.randomUUID()));
-          return;
-        }
-        // 按调用 ID 完成那一项轨迹，不能因为多个调用同名就互相覆盖。
-        if (event === "tool_result") {
-          updateAssistantToolTrace(assistantId, makeToolResultTrace(rawData as ChatStreamToolResult, crypto.randomUUID()));
-          return;
-        }
-        // 增量只追加正文；setState 使用函数式更新，以拿到并发到达时最新的消息数组。
-        if (event === "delta") {
-          const data = rawData as ChatStreamDelta;
-          if (!data.content) return;
-          setMessages((items) =>
-            items.map((item) =>
-              item.id === assistantId ? { ...item, content: item.content + data.content, responsePending: true } : item
-              )
-          );
-          return;
-        }
-        // 用服务端最终答案校准增量拼接，并保存真实 messageId，之后反馈才能准确关联持久消息。
-        if (event === "final") {
-          const data = rawData as ChatStreamFinal;
-          setMessages((items) =>
-            items.map((item) =>
-              item.id === assistantId
-                ? {
-                    ...item,
-                    content: data.answer,
-                    route: data.route,
-                    toolCalls: data.tool_calls,
-                    traceItems: finalizedTraceItems(data.agent_events, item.traceItems),
-                    compressionStats: data.compression_stats,
-                    progressiveCompaction: data.progressive_compaction,
-                    modelUsage: data.model_usage,
-                    contextDiagnostics: data.context_diagnostics,
-                    messageId: data.message_id,
-                    contextCollapsed: true,
-                    traceCollapsed: true,
-                    responsePending: false
-                  }
-                : item
-            )
-          );
-          if (data.route === "weekly_report") {
-            void loadProjectKnowledge(selectedRepo.id);
-          }
-          void loadRepoConversations(selectedRepo.id);
-        }
-      }, { signal: abortController.signal });
-    } catch (error) {
-      // 主动停止按取消展示，不把它和服务器失败混成同一种红色错误；停止浏览器读取不保证后端已撤销。
-      if (isAbortError(error)) {
-        markAssistantStopped(assistantId);
-        return;
-      }
-      setMessages((items) =>
-        items.map((item) =>
-          item.id === assistantId ? { ...item, content: `请求失败：${getFriendlyError(error)}`, responsePending: false, traceCollapsed: true } : item
-        )
-      );
-    } finally {
-      setMessages((items) =>
-        items.map((item) =>
-          item.id === assistantId ? { ...item, traceCollapsed: true, responsePending: false } : item
-        )
-      );
-      if (streamAbortRef.current === abortController) {
-        streamAbortRef.current = null;
-      }
-      setLoading(false);
-    }
-  }
-
-  // 计划模式先生成可检查的任务图，不立即执行；保留计划与对应消息，等待显式执行入口。
-  async function createWorkflowPlan(text = message) {
-    const trimmedText = text.trim();
-    if (!selectedRepo || !trimmedText) return;
-    const activeConversation = await ensureActiveConversation(trimmedText);
-    if (!activeConversation) return;
-
-    const userMessage: ChatMessage = { id: crypto.randomUUID(), role: "user", content: trimmedText };
-    const assistantId = crypto.randomUUID();
-    const chatHistory = recentChatHistory();
-    setMessages((items) => [
-      ...items,
-      userMessage,
-      {
-        id: assistantId,
-        role: "assistant",
-        content: "正在创建执行计划...",
-        route: "engineering_plan",
-        traceCollapsed: false,
-        responsePending: true
-      }
-    ]);
-    setMessage("");
-    setLoading(true);
-    try {
-      const data = await apiPost<ChatPlanResponse>("/api/chat/plan", {
-        repo_id: selectedRepo.id,
-        conversation_id: activeConversation.id,
-        message: trimmedText,
-        context: chatRequestContext(chatHistory)
-      });
-      setMessages((items) =>
-        items.map((item) =>
-          item.id === assistantId
-            ? {
-                ...item,
-                content: data.answer,
-                route: data.route,
-                toolCalls: data.tool_calls,
-                traceItems: traceItemsFromAgentEvents(data.agent_events ?? []),
-                workflowPlan: data.plan,
-                planSourceMessage: trimmedText,
-                planStatus: "ready",
-                traceCollapsed: true,
-                responsePending: false
-              }
-            : item
-        )
-      );
-      void loadRepoConversations(selectedRepo.id);
-    } catch (error) {
-      setMessages((items) =>
-        items.map((item) =>
-          item.id === assistantId
-            ? {
-                ...item,
-                content: `创建计划失败：${getFriendlyError(error)}`,
-                planStatus: "error",
-                responsePending: false,
-                traceCollapsed: true
-              }
-            : item
-        )
-      );
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  // 执行已确认的那条消息所带计划；复用流式事件呈现任务结果与 Observer 发现，不重新拼一份隐藏计划。
-  async function executeWorkflowPlan(messageId: string) {
-    if (!selectedRepo || loading) return;
-    const planMessage = messages.find((item) => item.id === messageId);
-    const workflowPlan = planMessage?.workflowPlan;
-    const sourceMessage = planMessage?.planSourceMessage;
-    if (!workflowPlan || !sourceMessage) return;
-    const activeConversation = await ensureActiveConversation(sourceMessage);
-    if (!activeConversation) return;
-
-    const chatHistory = recentChatHistory();
-    setLoading(true);
-    const abortController = new AbortController();
-    streamAbortRef.current = abortController;
-    setMessages((items) =>
-      items.map((item) =>
-        item.id === messageId
-          ? {
-              ...item,
-              content: "",
-              route: "engineering_workflow",
-              traceItems: [],
-              traceCollapsed: false,
-              responsePending: true,
-              planStatus: "executing"
-            }
-          : item
-      )
-    );
-    try {
-      await apiPostStream("/api/chat/plan/execute/stream", {
-        repo_id: selectedRepo.id,
-        conversation_id: activeConversation.id,
-        message: sourceMessage,
-        workflow_spec: workflowPlan,
-        context: chatRequestContext(chatHistory)
-      }, (event, rawData) => {
-        if (event === "tool_use") {
-          appendAssistantTrace(messageId, makeToolUseTrace(rawData as ChatStreamToolUse, crypto.randomUUID()));
-          return;
-        }
-        if (event === "tool_result") {
-          updateAssistantToolTrace(messageId, makeToolResultTrace(rawData as ChatStreamToolResult, crypto.randomUUID()));
-          return;
-        }
-        if (event === "delta") {
-          const data = rawData as ChatStreamDelta;
-          if (!data.content) return;
-          setMessages((items) =>
-            items.map((item) =>
-              item.id === messageId ? { ...item, content: item.content + data.content, responsePending: true } : item
-            )
-          );
-          return;
-        }
-        if (event === "final") {
-          const data = rawData as ChatStreamFinal;
-          setMessages((items) =>
-            items.map((item) =>
-              item.id === messageId
-                ? {
-                    ...item,
-                    content: data.answer,
-                    route: data.route,
-                    toolCalls: data.tool_calls,
-                    traceItems: finalizedTraceItems(data.agent_events, item.traceItems),
-                    messageId: data.message_id,
-                    traceCollapsed: true,
-                    responsePending: false,
-                    planStatus: data.route === "error" ? "error" : "done"
-                  }
-                : item
-            )
-          );
-          void loadRepoConversations(selectedRepo.id);
-        }
-      }, { signal: abortController.signal });
-    } catch (error) {
-      if (isAbortError(error)) {
-        markAssistantStopped(messageId);
-        return;
-      }
-      setMessages((items) =>
-        items.map((item) =>
-          item.id === messageId
-            ? {
-                ...item,
-                content: `执行计划失败：${getFriendlyError(error)}`,
-                planStatus: "error",
-                responsePending: false,
-                traceCollapsed: true
-              }
-            : item
-        )
-      );
-    } finally {
-      setMessages((items) =>
-        items.map((item) =>
-          item.id === messageId ? { ...item, traceCollapsed: true, responsePending: false } : item
-        )
-      );
-      if (streamAbortRef.current === abortController) {
-        streamAbortRef.current = null;
-      }
-      setLoading(false);
-    }
-  }
 
   const ownerOptions = useMemo(() => {
     const people = new Set<string>();
@@ -2513,7 +1983,6 @@ export default function DashboardPage() {
   const analysisModalIssue = analysisModalIssueId ? issues.find((item) => item.id === analysisModalIssueId) : undefined;
   const analysisModalPr = analysisModalPrId ? prs.find((item) => item.id === analysisModalPrId) : undefined;
   const analysisModalRun = analysisModalRunId ? runs.find((item) => item.id === analysisModalRunId) : undefined;
-  const isEmptyConversation = messages.length === 0 || (messages.length === 1 && messages[0]?.id.startsWith("welcome-"));
   const indexSnoozed = Boolean(
     selectedProjectIndexState?.snoozed_until && new Date(selectedProjectIndexState.snoozed_until).getTime() > Date.now()
   );
@@ -2603,7 +2072,7 @@ export default function DashboardPage() {
                   <button
                     onClick={(event) => {
                       event.stopPropagation();
-                      addConversation(repo).catch(() => undefined);
+                      addConversation(repo);
                     }}
                     className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 opacity-0 transition hover:bg-white hover:text-ink group-hover:opacity-100"
                     title="添加会话"
@@ -2634,9 +2103,21 @@ export default function DashboardPage() {
                           title={conversation.title}
                         >
                           <span className="truncate">{conversation.title}</span>
-                          <span className="shrink-0 text-xs text-slate-400">{formatRelativeTime(conversation.updated_at)}</span>
+                          {paneActivity[paneKey(conversation)] === "busy" ? (
+                            <span className="inline-flex shrink-0 items-center gap-1 text-xs text-accent">
+                              <RefreshCw className="h-3 w-3 animate-spin" />回复中
+                            </span>
+                          ) : <span className="shrink-0 text-xs text-slate-400">{formatRelativeTime(conversation.updated_at)}</span>}
                         </button>
+                        {isSelectedRepo && primary?.id !== conversation.id && secondary?.id !== conversation.id && (
+                          <button title="并排打开" aria-label={`并排打开 ${conversation.title}`}
+                            onClick={() => setSideId(conversation.id)}
+                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 hover:bg-white hover:text-accent">
+                            <Columns2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         <button
+                          disabled={paneActivity[paneKey(conversation)] === "busy"}
                           onClick={() => removeConversation(repo, conversation).catch(() => undefined)}
                           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 opacity-0 transition hover:bg-rose-50 hover:text-rose-600 group-hover/conversation:opacity-100"
                           title="删除会话"
@@ -2667,9 +2148,16 @@ export default function DashboardPage() {
       </aside>
 
       <section
-        className="grid min-h-0 min-w-0 bg-[#fffaf6]"
-        style={{ gridTemplateColumns: `minmax(460px,1fr) 8px ${workspaceWidth}px`, gridTemplateRows: "auto minmax(0,1fr)" }}
+        className="grid min-h-0 min-w-0 overflow-x-auto bg-[#fffaf6]"
+        style={{ gridTemplateColumns: secondary ? "repeat(2, minmax(330px,1fr))" : `minmax(460px,1fr) 8px ${workspaceWidth}px`, gridTemplateRows: "auto minmax(0,1fr)" }}
       >
+        {secondary ? (
+          <header className="col-start-1 row-start-1 flex h-[49px] min-w-0 items-center gap-2 border-b border-line bg-white px-4">
+            <Columns2 className="h-4 w-4 shrink-0 text-accent" />
+            <h2 className="min-w-0 flex-1 truncate font-semibold">{primary.title}</h2>
+            <span className="max-w-[45%] truncate text-xs text-slate-500">{selectedRepo?.name}</span>
+          </header>
+        ) : (
         <section className="col-start-1 row-start-1 shrink-0 border-b border-line bg-white/90 px-4 py-2">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
@@ -2677,11 +2165,16 @@ export default function DashboardPage() {
                 <h2 className="font-semibold text-ink">总览</h2>
                 <span className="text-xs text-slate-500">当前代码仓</span>
                 <span className="truncate text-sm font-semibold text-ink">{selectedRepo?.full_name || "未选择仓库"}</span>
-                {selectedConversation && <span className="rounded-full bg-panel px-2 py-0.5 text-xs text-slate-600">会话：{selectedConversation.title}</span>}
+                {primary && <span className="max-w-56 truncate rounded-full bg-panel px-2 py-0.5 text-xs text-slate-600">会话：{primary.title}</span>}
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-3">
-              <div className="rounded-full border border-teal-200 bg-teal-50 px-3 py-1 text-xs font-medium text-teal-800">Production Workspace</div>
+              {selectedRepo && primary && (
+                <button onClick={() => addConversation(selectedRepo, true)}
+                  className="inline-flex items-center gap-1 rounded-md border border-line px-2 py-1 text-xs text-accent hover:bg-teal-50">
+                  <Columns2 className="h-4 w-4" />并排新会话
+                </button>
+              )}
               <button onClick={openAddProject} className="text-xs text-accent hover:underline">
                 管理项目
               </button>
@@ -2697,6 +2190,8 @@ export default function DashboardPage() {
           </div>
         </section>
 
+        )}
+        {!secondary && <>
         <div className="col-start-2 row-span-2 row-start-1 cursor-col-resize border-x border-line bg-slate-100 transition hover:bg-teal-100" onMouseDown={startResize} title="拖拽调整 Workspace 宽度" />
 
         <aside className="col-start-3 row-span-2 row-start-1 flex min-h-0 min-w-0 flex-col bg-[#fffaf6]">
@@ -2917,209 +2412,41 @@ export default function DashboardPage() {
           )}
           </div>
         </aside>
-
-          <section className="flex min-h-0 min-w-0 flex-col bg-[#fffaf6]">
-            <div ref={chatScrollRef} className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-              <div className="flex w-full flex-col gap-4">
-                {messages.map((item) => {
-                  const isWelcome = item.id.startsWith("welcome-");
-                  const traceItems = item.traceItems ?? [];
-                  const failedTools = (item.toolCalls ?? []).filter((call) => call.status === "error");
-                  const failedToolTitle = failedTools.map((call) => `${call.tool_name}: ${call.error ?? "failed"}`).join("\n");
-                  return (
-                    <div key={item.id} className={`flex ${item.role === "user" ? "justify-end" : "justify-start"}`}>
-                      <div
-                        className={`${isWelcome ? "w-full max-w-none rounded-md" : "max-w-[80%] rounded-2xl"} px-4 py-3 text-sm leading-7 shadow-sm ${
-                          item.role === "user" ? "bg-[#ffd9ca] text-slate-800" : "border border-line bg-white text-slate-700"
-                        }`}
-                      >
-                        {item.role === "assistant" ? (
-                          <>
-                            {item.workflowPlan && (
-                              <WorkflowPlanCard
-                                plan={item.workflowPlan}
-                                status={item.planStatus ?? "ready"}
-                                disabled={loading || Boolean(item.responsePending) || item.planStatus === "done"}
-                                onExecute={() => executeWorkflowPlan(item.id)}
-                              />
-                            )}
-                            {item.content.trim() ? (
-                              <div className={item.workflowPlan ? "mt-3" : ""}>
-                                <MarkdownMessage content={item.content} />
-                              </div>
-                            ) : traceItems.length === 0 ? (
-                              <div className="text-slate-500">Agent 正在分析...</div>
-                            ) : null}
-                          </>
-                        ) : (
-                          <div className="whitespace-pre-wrap">{item.content}</div>
-                        )}
-                        {item.route && (
-                          <div className="mt-3 flex flex-wrap gap-2 border-t border-line pt-2 text-xs text-slate-500">
-                            <span>route: {item.route}</span>
-                            <span>tools: {item.toolCalls?.length ?? 0}</span>
-                            {failedTools.length > 0 && (
-                              <span className="text-rose-600" title={failedToolTitle}>
-                                failed: {failedTools.length}
-                              </span>
-                            )}
-                          </div>
-                        )}
-                        {item.role === "assistant" && item.compressionStats && Object.keys(item.compressionStats).length > 0 && (
-                          <ContextDiagnostics
-                            compressionStats={item.compressionStats}
-                            progressiveCompaction={item.progressiveCompaction ?? {}}
-                            modelUsage={item.modelUsage ?? []}
-                            contextDiagnostics={item.contextDiagnostics ?? {}}
-                            collapsed={item.contextCollapsed !== false}
-                            onToggle={() => toggleContextDiagnostics(item.id)}
-                          />
-                        )}
-                        {item.role === "assistant" && traceItems.length > 0 && (
-                          <div className="mt-3">
-                            <ChatTraceInline
-                              traceItems={traceItems}
-                              collapsed={item.responsePending ? false : Boolean(item.traceCollapsed)}
-                              responsePending={Boolean(item.responsePending)}
-                              onToggle={() => toggleAssistantTrace(item.id)}
-                            />
-                          </div>
-                        )}
-                        {item.role === "assistant" && item.responsePending && (traceItems.length > 0 || item.content.trim()) && (
-                          <div className="mt-3 flex items-center gap-2 rounded-md border border-teal-100 bg-teal-50 px-3 py-2 text-xs text-slate-600">
-                            <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-accent" />
-                            <span>Agent 正在回复，工具结果已收集，正在整理最终回答...</span>
-                          </div>
-                        )}
-                        {item.role === "assistant" && item.messageId && !item.responsePending && selectedRepo && selectedConversation && (
-                          <FeedbackControls
-                            repoId={selectedRepo.id}
-                            conversationId={selectedConversation.id}
-                            messageId={item.messageId}
-                            initialFeedback={item.feedback}
-                            onSaved={(feedback) =>
-                              setMessages((current) =>
-                                current.map((message) => (message.id === item.id ? { ...message, feedback } : message))
-                              )
-                            }
-                          />
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-                {selectedRepo && isEmptyConversation && selectedProjectIndexState && !indexSnoozed && selectedProjectIndexState.status !== "ready" && (
-                  <MemoryIndexPromptCard
-                    repo={selectedRepo}
-                    state={selectedProjectIndexState}
-                    scanning={indexScanningRepoId === selectedRepo.id || selectedProjectIndexState.status === "building"}
-                    error={indexActionError}
-                    onStartScan={startProjectIndexScan}
-                    onSnooze={snoozeProjectIndexPrompt}
-                  />
-                )}
-              </div>
-            </div>
-
-            <div className="border-t border-line bg-white/90 p-4">
-              <div className="w-full">
-                {(promptSuggestions.length > 0 || loadingPrompts) && (
-                  <div className="mb-3 flex items-center gap-2">
-                    <div ref={promptRowRef} className="relative min-w-0 flex-1 overflow-hidden">
-                      <div className="flex min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap">
-                      {loadingPrompts && promptSuggestions.length === 0 && (
-                        <span className="shrink-0 rounded-full border border-line bg-panel px-3 py-1.5 text-xs text-slate-500">
-                          推荐生成中{promptLoadingDots}
-                        </span>
-                      )}
-                      {promptSuggestions.slice(0, visiblePromptCount).map((prompt) => (
-                        <button
-                          key={prompt}
-                          onClick={() => askAgent(prompt)}
-                          disabled={!selectedRepo || loading || loadingPrompts}
-                          className="max-w-full shrink-0 truncate rounded-full border border-line bg-panel px-3 py-1.5 text-xs text-slate-600 transition hover:border-teal-200 hover:bg-teal-50 disabled:opacity-60"
-                          title={prompt}
-                        >
-                          {prompt}
-                        </button>
-                      ))}
-                      </div>
-                      <div
-                        ref={promptMeasureRef}
-                        className="pointer-events-none invisible absolute -left-[9999px] top-0 flex items-center gap-2 whitespace-nowrap"
-                        aria-hidden="true"
-                      >
-                        {promptSuggestions.map((prompt) => (
-                          <button
-                            key={prompt}
-                            type="button"
-                            data-prompt-chip-measure
-                            className="shrink-0 rounded-full border border-line bg-panel px-3 py-1.5 text-xs text-slate-600"
-                            tabIndex={-1}
-                          >
-                            {prompt}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    {promptSuggestions.length > 0 && (
-                      <button
-                        onClick={refreshPromptSuggestions}
-                        disabled={!selectedRepo || loading || loadingPrompts}
-                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-line bg-white text-slate-500 transition hover:border-teal-200 hover:bg-teal-50 disabled:cursor-not-allowed disabled:opacity-50"
-                        title="刷新推荐提示语"
-                        aria-label="刷新推荐提示语"
-                      >
-                        <RefreshCw className={`h-4 w-4 ${loadingPrompts ? "animate-spin" : ""}`} />
-                      </button>
-                    )}
-                  </div>
-                )}
-                <div className="flex items-stretch gap-3">
-                  <textarea
-                    className={`max-h-40 min-h-[5.5rem] flex-1 resize-none rounded-md border bg-white px-3 py-3 text-sm leading-6 outline-none transition focus:border-teal-500 focus:ring-2 focus:ring-teal-100 ${
-                      planMode ? "border-teal-200" : "border-line"
-                    }`}
-                    value={message}
-                    onChange={(event) => setMessage(event.target.value)}
-                    placeholder="输入消息，询问当前代码仓..."
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" && !event.shiftKey) {
-                        event.preventDefault();
-                        if (!loading) {
-                          planMode ? createWorkflowPlan() : askAgent();
-                        }
-                      }
-                    }}
-                  />
-                  <div className="flex w-12 shrink-0 flex-col gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setPlanMode((value) => !value)}
-                      disabled={loading}
-                      aria-pressed={planMode}
-                      className={`inline-flex h-8 w-12 items-center justify-center rounded-md border transition disabled:opacity-60 ${
-                        planMode
-                          ? "border-teal-600 bg-teal-600 text-white shadow-sm"
-                          : "border-line bg-white text-slate-500 hover:border-teal-200 hover:bg-teal-50"
-                      }`}
-                      title={planMode ? "切换到对话模式" : "切换到计划模式"}
-                    >
-                      <ListTodo className="h-4 w-4" />
-                    </button>
-                    <button
-                      onClick={() => (loading ? stopAgentResponse() : planMode ? createWorkflowPlan() : askAgent())}
-                      disabled={!selectedRepo || (!loading && !message.trim())}
-                      className="inline-flex min-h-12 flex-1 items-center justify-center rounded-md bg-accent text-white transition hover:bg-teal-700 disabled:opacity-60"
-                      title={loading ? "停止响应" : "发送"}
-                    >
-                      {loading ? <Square className="h-4 w-4 fill-current" /> : <Send className="h-5 w-5" />}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </section>
+        </>}
+        {repos.flatMap(repo => (conversationMap[repo.id] ?? []).map(conversation => {
+          const key = paneKey(conversation);
+          const position = conversation.id === primary?.id ? "main" : conversation.id === secondary?.id ? "side" : "hidden";
+          if (position === "hidden" && !paneActivity[key]) return null;
+          return (
+            <ChatPane
+              key={key}
+              position={position}
+              selectedRepo={repo}
+              conversation={conversation}
+              onClose={() => setSideId("")}
+              onCreated={attachConversation}
+              onActivity={state => setPaneActivity(items => items[key] === state ? items : { ...items, [key]: state })}
+              loadRepoConversations={loadRepoConversations}
+              loadProjectKnowledge={loadProjectKnowledge}
+              teamMembers={teamMembers}
+              memoryNotes={memoryNotes}
+              promptSuggestions={promptSuggestions}
+              loadingPrompts={loadingPrompts}
+              promptLoadingDots={promptLoadingDots}
+              refreshPromptSuggestions={refreshPromptSuggestions}
+              indexPrompt={selectedProjectIndexState && !indexSnoozed && selectedProjectIndexState.status !== "ready" ? (
+                <MemoryIndexPromptCard
+                  repo={repo}
+                  state={selectedProjectIndexState}
+                  scanning={indexScanningRepoId === repo.id || selectedProjectIndexState.status === "building"}
+                  error={indexActionError}
+                  onStartScan={startProjectIndexScan}
+                  onSnooze={snoozeProjectIndexPrompt}
+                />
+              ) : null}
+            />
+          );
+        }))}
 
       </section>
       {isAddProjectOpen && (
@@ -3191,6 +2518,817 @@ export default function DashboardPage() {
         />
       )}
     </div>
+  );
+}
+
+function paneKey(conversation: ProjectConversation) {
+  return conversation.clientKey ?? conversation.id;
+}
+
+function mergeConversations(existing: ProjectConversation[] = [], rows: ProjectConversation[]) {
+  const drafts = existing.filter(item => isDraftConversationId(item.id));
+  const keys = new Map(existing.map(item => [item.id, paneKey(item)]));
+  return [...drafts, ...rows.map(row => ({ ...row, clientKey: keys.get(row.id) ?? row.id }))];
+}
+
+// 每个已打开的会话拥有自己的输入框、消息、计划和请求。隐藏窗口仍可接收自己的流式事件。
+function ChatPane({
+  position, selectedRepo, conversation, onClose, onCreated, onActivity, loadRepoConversations,
+  loadProjectKnowledge, teamMembers, memoryNotes, promptSuggestions, loadingPrompts,
+  promptLoadingDots, refreshPromptSuggestions, indexPrompt
+}: {
+  position: "main" | "side" | "hidden";
+  selectedRepo: Repository;
+  conversation: ProjectConversation;
+  onClose: () => void;
+  onCreated: (draft: ProjectConversation, created: ProjectConversation) => void;
+  onActivity: (state: "busy" | "retained") => void;
+  loadRepoConversations: (repoId: string) => Promise<ProjectConversation[]>;
+  loadProjectKnowledge: (repoId: string) => Promise<void>;
+  teamMembers: TeamMember[];
+  memoryNotes: MemoryNote[];
+  promptSuggestions: string[];
+  loadingPrompts: boolean;
+  promptLoadingDots: string;
+  refreshPromptSuggestions: () => void;
+  indexPrompt: React.ReactNode;
+}) {
+  const selectedConversation = isDraftConversationId(conversation.id) ? undefined : conversation;
+  const [readingHistory, setReadingHistory] = useState(Boolean(selectedConversation));
+  const [startError, setStartError] = useState("");
+  const [message, setMessage] = useState("");
+  const [messages, setMessages] = useState<ChatMessage[]>([]);  // 当前页面消息投影，完整原文仍以服务端历史为准
+  const [loading, setLoading] = useState(false);
+  const [planMode, setPlanMode] = useState(false);  // 先规划还是直接对话的界面模式
+  // AbortController 跨渲染保存在 ref，点击停止时取消当前读取；ref 更新不触发额外渲染。
+  const streamAbortRef = useRef<AbortController | null>(null);  // 当前浏览器流的取消句柄，跨渲染保留
+  const chatScrollRef = useRef<HTMLDivElement>(null);  // 聊天滚动容器，不参与业务数据持久化
+  const promptRowRef = useRef<HTMLDivElement>(null);
+  const promptMeasureRef = useRef<HTMLDivElement>(null);
+  const [visiblePromptCount, setVisiblePromptCount] = useState(5);  // 按实测宽度决定可显示的推荐数量
+  function welcomeMessage(repo: Repository, conversation?: ProjectConversation): ChatMessage {
+    return {
+      id: `welcome-${repo.id}-${conversation?.id ?? "default"}`,
+      role: "assistant",
+      content: `已切换到仓库 ${repo.full_name}${conversation ? ` / ${conversation.title}` : ""}。你可以直接问我 Issue、PR、CI 或周报相关问题。`
+    };
+  }
+
+  // 读取当前仓库/会话的完整持久历史，并与反馈按消息 ID 关联。
+  // 内部向前翻页时用最早消息作 before 游标，将较早页 unshift 到数组前，维持时间顺序。
+  // 空历史显示欢迎消息；有历史则从元数据恢复工具、压缩和模型用量等面板。
+  // 这里不是只读模型近期投影，否则正式压缩后用户就再也看不到更早原文。
+  async function loadChatHistory(repo: Repository, conversation: ProjectConversation, signal: AbortSignal) {
+    async function loadCompleteHistory() {
+      const pageSize = 500;
+      const history: ChatHistoryMessage[] = [];  // 跨页累计的持久历史，页面取完后一次设置显示消息，避免每页覆盖前一页
+      let beforeMessageId: string | undefined;  // 初始没有“比哪条更早”的游标，首请求取最新页，后续用当前最早消息身份往前翻
+      // 聊天历史可能超过一页，持续向更早的消息翻页，直到不足一页或游标不再前进，不能只显示最新 500 条。
+      while (true) {
+        const cursor = beforeMessageId ? `&before_message_id=${beforeMessageId}` : "";
+        const page = await apiGet<ChatHistoryMessage[]>(
+          `/api/chat/history?repo_id=${repo.id}&conversation_id=${conversation.id}&limit=${pageSize}${cursor}`
+        );
+        // 接口每次返回一个较早区间，将新页放到前面，最终数组仍是从旧到新的时间线。
+        if (signal.aborted) return [];
+        history.unshift(...page);
+        // 不足一页表示没有更多旧消息；游标不前进也会在下面退出，防止重复取同一页。
+        if (page.length < pageSize) break;
+        const nextCursor = page[0]?.id;
+        if (!nextCursor || nextCursor === beforeMessageId) break;
+        beforeMessageId = nextCursor;
+      }
+      return history;
+    }
+
+    // 历史和反馈互不依赖，可同时请求，拿齐后按消息 ID 关联；不是按返回数组索引猜对应关系。
+    const [history, feedbackRows] = await Promise.all([
+      loadCompleteHistory(),
+      apiGet<ChatFeedbackRecord[]>(`/api/chat/feedback?repo_id=${repo.id}&conversation_id=${conversation.id}&limit=200`)
+    ]);
+    if (signal.aborted) return;
+    if (!history.length) {
+      setMessages([welcomeMessage(repo, conversation)]);
+      return;
+    }
+    const feedbackByMessage = new Map(feedbackRows.map((item) => [item.assistant_message_id, item]));
+    setMessages(
+      history
+        .filter((item) => item.role === "user" || item.role === "assistant")
+        .map((item) => ({
+          id: item.id,
+          messageId: item.id,
+          role: item.role,
+          content: item.content,
+          route: item.route ?? undefined,
+          toolCalls: item.tool_calls ?? [],
+          traceItems: traceItemsFromAgentEvents(item.agent_events ?? []),
+          traceCollapsed: true,
+          compressionStats: item.compression_stats,
+          progressiveCompaction: item.progressive_compaction,
+          modelUsage: item.model_usage,
+          contextDiagnostics: item.context_diagnostics,
+          contextCollapsed: true,
+          responsePending: false,
+          feedback: feedbackByMessage.get(item.id)
+        }))
+    );
+  }
+
+  useEffect(() => {
+    const history = new AbortController();
+    if (selectedConversation) {
+      loadChatHistory(selectedRepo, selectedConversation, history.signal)
+        .catch(() => {
+          if (!history.signal.aborted) setMessages([welcomeMessage(selectedRepo, selectedConversation)]);
+        })
+        .finally(() => {
+          if (!history.signal.aborted) setReadingHistory(false);
+        });
+    }
+    return () => {
+      history.abort();
+      streamAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    const node = chatScrollRef.current;
+    if (!node) return;
+    node.scrollTo({ top: node.scrollHeight, behavior: loading ? "smooth" : "auto" });
+  }, [messages, loading, position]);
+
+  useEffect(() => {
+    if (position === "hidden") return;
+    if (promptSuggestions.length === 0) {
+      setVisiblePromptCount(5);
+      return;
+    }
+
+    function updateVisiblePromptCount() {
+      const row = promptRowRef.current;
+      const measure = promptMeasureRef.current;
+      if (!row || !measure) return;
+      const rowWidth = row.clientWidth;
+      const chips = Array.from(measure.querySelectorAll<HTMLButtonElement>("[data-prompt-chip-measure]"));
+      if (!rowWidth || chips.length === 0) return;
+
+      const gap = 8;  // 相邻按钮之间的像素间距，首个按钮前不计这段空隙
+      let usedWidth = 0;  // 本行已选推荐按钮的实际像素宽度；开始尚未放入按钮，所以为 0
+      let nextCount = 0;  // 下一次应显示的按钮个数，从 0 开始逐个试装，最后至少保留 1 个
+      // 逐个量真实按钮宽度并试装，中文长度、图标和字体不同，不能按字符数猜能摆几个。
+      for (const chip of chips) {
+        const chipWidth = Math.ceil(chip.getBoundingClientRect().width);
+        // 首项不加前置间距，后续项连同间距一起算，避免总宽度估少导致溢出。
+        const widthWithGap = chipWidth + (nextCount > 0 ? gap : 0);
+        if (nextCount === 0 || usedWidth + widthWithGap <= rowWidth) {
+          usedWidth += widthWithGap;
+          nextCount += 1;
+          continue;
+        }
+        break;
+      }
+      setVisiblePromptCount(Math.min(promptSuggestions.length, Math.max(1, nextCount)));
+    }
+
+    // 等浏览器布局后测按钮真实宽度；字符数不能可靠预测中英文、图标和字体占多少像素。
+    const frame = window.requestAnimationFrame(updateVisiblePromptCount);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && promptRowRef.current) {
+      observer = new ResizeObserver(updateVisiblePromptCount);
+      observer.observe(promptRowRef.current);
+    }
+    window.addEventListener("resize", updateVisiblePromptCount);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      observer?.disconnect();
+      window.removeEventListener("resize", updateVisiblePromptCount);
+    };
+  }, [promptSuggestions, loadingPrompts, position]);
+
+  // 停止浏览器侧当前流；不承诺取消已经完成的外部请求，最终事实需要回查后端运行记录。
+  function stopAgentResponse() {
+    streamAbortRef.current?.abort();
+  }
+
+  function markAssistantStopped(assistantId: string) {
+    setMessages((items) =>
+      items.map((item) => {
+        if (item.id !== assistantId) return item;
+        const content = item.content.trim() ? `${item.content.trim()}\n\n已停止响应。` : "已停止响应。";
+        return { ...item, content, responsePending: false, traceCollapsed: true, planStatus: item.workflowPlan ? "ready" : item.planStatus };
+      })
+    );
+  }
+
+  function isAbortError(error: unknown) {
+    return error instanceof DOMException && error.name === "AbortError";
+  }
+
+  function appendAssistantTrace(assistantId: string, traceItem: ChatTraceItem) {
+    setMessages((items) =>
+      items.map((item) =>
+        item.id === assistantId
+          ? { ...item, traceItems: [...(item.traceItems ?? []), traceItem], traceCollapsed: false, responsePending: true }
+          : item
+      )
+    );
+  }
+
+  // 先定位正在更新的 assistant 消息，再用调用 ID 回填对应工具 trace 的状态与结果。
+  // 同一个工具名可以多次用不同参数调用，所以不能只按 tool_name 覆盖。
+  // 先前没看到开始事件时也需兼容结果到达，避免流式时序让整个工具记录丢失。
+  function updateAssistantToolTrace(assistantId: string, result: ChatTraceItem) {
+    setMessages((items) =>
+      items.map((item) => {
+        if (item.id !== assistantId) return item;
+        const traceItems = item.traceItems ?? [];
+        const existingIndex = result.toolUseId ? traceItems.findIndex((trace) => trace.toolUseId === result.toolUseId) : -1;
+        if (existingIndex < 0) {
+          return { ...item, traceItems: [...traceItems, result], traceCollapsed: false, responsePending: true };
+        }
+        return {
+          ...item,
+          traceCollapsed: false,
+          responsePending: true,
+          traceItems: traceItems.map((trace, index) =>
+            index === existingIndex ? { ...trace, ...result, id: trace.id } : trace
+          )
+        };
+      })
+    );
+  }
+
+  function toggleAssistantTrace(messageId: string) {
+    setMessages((items) =>
+      items.map((item) =>
+        item.id === messageId ? { ...item, traceCollapsed: !item.traceCollapsed } : item
+      )
+    );
+  }
+
+  function toggleContextDiagnostics(messageId: string) {
+    setMessages((items) =>
+      items.map((item) =>
+        item.id === messageId ? { ...item, contextCollapsed: !item.contextCollapsed } : item
+      )
+    );
+  }
+
+  function recentChatHistory() {
+    return messages
+      .filter((item) => !item.id.startsWith("welcome-") && item.content.trim())
+      .slice(-8)
+      .map((item) => ({ role: item.role, content: item.content }));
+  }
+
+  // 客户端只提交界面已有的辅助上下文；真正系统输入、工具集合和证据仍由后端校验/组装。
+  function chatRequestContext(chatHistory: Array<{ role: string; content: string }>) {
+    return {
+      time_range: "7d",
+      messages: chatHistory,
+      team_members: teamMembers.map(({ name, role, strengths, techStack }) => ({ name, role, strengths, techStack })),
+      project_memory: memoryNotes.map(({ title, content }) => ({ title, content }))
+    };
+  }
+
+  function finishRequest() {
+    streamAbortRef.current = null;
+    setLoading(false);
+    onActivity("retained");
+  }
+
+  async function beginRequest(initialMessage: string) {
+    if (streamAbortRef.current || readingHistory) return;
+    const abortController = new AbortController();
+    streamAbortRef.current = abortController;
+    setLoading(true);
+    setStartError("");
+    onActivity("busy");
+    try {
+      let activeConversation = selectedConversation;
+      if (!activeConversation) {
+        activeConversation = await apiPost<ProjectConversation>(`/api/repos/${selectedRepo.id}/conversations`, {
+          title: summarizeConversationTitle(initialMessage)
+        });
+        onCreated(conversation, activeConversation);
+      }
+      if (abortController.signal.aborted) {
+        finishRequest();
+        return;
+      }
+      return { activeConversation, abortController };
+    } catch (error) {
+      setStartError(getFriendlyError(error));
+      finishRequest();
+    }
+  }
+
+  // 先验证输入并取得真实会话，再追加用户消息、建立 assistant 占位，最后发 SSE 请求。
+  // 每轮生成单独 assistantId，流式事件只更新对应消息，不把其他回答也跟着追加。
+  // delta 更新正文；tool_use/tool_result 维护工具轨迹；final 替换正文并接收 message_id 等持久信息。
+  // 浏览器主动取消与服务端执行取消不同，已有外部操作不由 AbortController 自动回滚。
+  // catch 处理实际抛出的错误/取消，finally 统一恢复交互状态；这不是实现了任意断流的事务回滚。
+  async function askAgent(text = message) {
+    const trimmedText = text.trim();
+    if (!selectedRepo || !trimmedText) return;
+    const request = await beginRequest(trimmedText);
+    if (!request) return;
+    const { activeConversation, abortController } = request;
+
+    const userMessage: ChatMessage = { id: crypto.randomUUID(), role: "user", content: trimmedText };
+    const assistantId = crypto.randomUUID();
+    // 先取得发送前历史，再追加本次消息，避免客户端上下文把同一用户问题重复放入两次。
+    const chatHistory = recentChatHistory();
+    setMessages((items) => [...items, userMessage]);
+    setMessage(current => current === message ? "" : current);
+    try {
+      setMessages((items) => [
+        ...items,
+        {
+          id: assistantId,
+          role: "assistant",
+          content: "",
+          traceCollapsed: false,
+          responsePending: true
+        }
+      ]);
+      await apiPostStream("/api/chat/stream", {
+        repo_id: selectedRepo.id,
+        conversation_id: activeConversation.id,
+        message: trimmedText,
+        context: chatRequestContext(chatHistory)
+      }, (event, rawData) => {
+        // 这是服务端明确公开的说明文本，显示为进度；不表示读取模型隐藏思维。
+        if (event === "thought") {
+          const data = rawData as { content?: string };
+          if (data.content?.trim()) {
+            appendAssistantTrace(assistantId, {
+              id: crypto.randomUUID(),
+              kind: "thinking",
+              title: "公开思路",
+              content: data.content,
+              status: "done"
+            });
+          }
+          return;
+        }
+        // 先建立运行中的工具行，结果事件用同一调用身份回填。
+        if (event === "tool_use") {
+          appendAssistantTrace(assistantId, makeToolUseTrace(rawData as ChatStreamToolUse, crypto.randomUUID()));
+          return;
+        }
+        // 按调用 ID 完成那一项轨迹，不能因为多个调用同名就互相覆盖。
+        if (event === "tool_result") {
+          updateAssistantToolTrace(assistantId, makeToolResultTrace(rawData as ChatStreamToolResult, crypto.randomUUID()));
+          return;
+        }
+        // 增量只追加正文；setState 使用函数式更新，以拿到并发到达时最新的消息数组。
+        if (event === "delta") {
+          const data = rawData as ChatStreamDelta;
+          if (!data.content) return;
+          setMessages((items) =>
+            items.map((item) =>
+              item.id === assistantId ? { ...item, content: item.content + data.content, responsePending: true } : item
+              )
+          );
+          return;
+        }
+        // 用服务端最终答案校准增量拼接，并保存真实 messageId，之后反馈才能准确关联持久消息。
+        if (event === "final") {
+          const data = rawData as ChatStreamFinal;
+          setMessages((items) =>
+            items.map((item) =>
+              item.id === assistantId
+                ? {
+                    ...item,
+                    content: data.answer,
+                    route: data.route,
+                    toolCalls: data.tool_calls,
+                    traceItems: finalizedTraceItems(data.agent_events, item.traceItems),
+                    compressionStats: data.compression_stats,
+                    progressiveCompaction: data.progressive_compaction,
+                    modelUsage: data.model_usage,
+                    contextDiagnostics: data.context_diagnostics,
+                    messageId: data.message_id,
+                    contextCollapsed: true,
+                    traceCollapsed: true,
+                    responsePending: false
+                  }
+                : item
+            )
+          );
+          if (data.route === "weekly_report") {
+            void loadProjectKnowledge(selectedRepo.id);
+          }
+          void loadRepoConversations(selectedRepo.id);
+        }
+      }, { signal: abortController.signal });
+    } catch (error) {
+      // 主动停止按取消展示，不把它和服务器失败混成同一种红色错误；停止浏览器读取不保证后端已撤销。
+      if (isAbortError(error)) {
+        markAssistantStopped(assistantId);
+        return;
+      }
+      setMessages((items) =>
+        items.map((item) =>
+          item.id === assistantId ? { ...item, content: `请求失败：${getFriendlyError(error)}`, responsePending: false, traceCollapsed: true } : item
+        )
+      );
+    } finally {
+      setMessages((items) =>
+        items.map((item) =>
+          item.id === assistantId ? { ...item, traceCollapsed: true, responsePending: false } : item
+        )
+      );
+      finishRequest();
+    }
+  }
+
+  // 计划模式先生成可检查的任务图，不立即执行；保留计划与对应消息，等待显式执行入口。
+  async function createWorkflowPlan(text = message) {
+    const trimmedText = text.trim();
+    if (!selectedRepo || !trimmedText) return;
+    const request = await beginRequest(trimmedText);
+    if (!request) return;
+    const { activeConversation, abortController } = request;
+
+    const userMessage: ChatMessage = { id: crypto.randomUUID(), role: "user", content: trimmedText };
+    const assistantId = crypto.randomUUID();
+    const chatHistory = recentChatHistory();
+    setMessages((items) => [
+      ...items,
+      userMessage,
+      {
+        id: assistantId,
+        role: "assistant",
+        content: "正在创建执行计划...",
+        route: "engineering_plan",
+        traceCollapsed: false,
+        responsePending: true
+      }
+    ]);
+    setMessage(current => current === message ? "" : current);
+    try {
+      const data = await apiPost<ChatPlanResponse>("/api/chat/plan", {
+        repo_id: selectedRepo.id,
+        conversation_id: activeConversation.id,
+        message: trimmedText,
+        context: chatRequestContext(chatHistory)
+      }, { signal: abortController.signal });
+      setMessages((items) =>
+        items.map((item) =>
+          item.id === assistantId
+            ? {
+                ...item,
+                content: data.answer,
+                route: data.route,
+                toolCalls: data.tool_calls,
+                traceItems: traceItemsFromAgentEvents(data.agent_events ?? []),
+                workflowPlan: data.plan,
+                planSourceMessage: trimmedText,
+                planStatus: "ready",
+                traceCollapsed: true,
+                responsePending: false
+              }
+            : item
+        )
+      );
+      void loadRepoConversations(selectedRepo.id);
+    } catch (error) {
+      setMessages((items) =>
+        items.map((item) =>
+          item.id === assistantId
+            ? {
+                ...item,
+                content: isAbortError(error) ? "已停止响应。" : `创建计划失败：${getFriendlyError(error)}`,
+                planStatus: "error",
+                responsePending: false,
+                traceCollapsed: true
+              }
+            : item
+        )
+      );
+    } finally {
+      finishRequest();
+    }
+  }
+
+  // 执行已确认的那条消息所带计划；复用流式事件呈现任务结果与 Observer 发现，不重新拼一份隐藏计划。
+  async function executeWorkflowPlan(messageId: string) {
+    if (!selectedRepo || loading) return;
+    const planMessage = messages.find((item) => item.id === messageId);
+    const workflowPlan = planMessage?.workflowPlan;
+    const sourceMessage = planMessage?.planSourceMessage;
+    if (!workflowPlan || !sourceMessage) return;
+    const request = await beginRequest(sourceMessage);
+    if (!request) return;
+    const { activeConversation, abortController } = request;
+
+    const chatHistory = recentChatHistory();
+    setMessages((items) =>
+      items.map((item) =>
+        item.id === messageId
+          ? {
+              ...item,
+              content: "",
+              route: "engineering_workflow",
+              traceItems: [],
+              traceCollapsed: false,
+              responsePending: true,
+              planStatus: "executing"
+            }
+          : item
+      )
+    );
+    try {
+      await apiPostStream("/api/chat/plan/execute/stream", {
+        repo_id: selectedRepo.id,
+        conversation_id: activeConversation.id,
+        message: sourceMessage,
+        workflow_spec: workflowPlan,
+        context: chatRequestContext(chatHistory)
+      }, (event, rawData) => {
+        if (event === "tool_use") {
+          appendAssistantTrace(messageId, makeToolUseTrace(rawData as ChatStreamToolUse, crypto.randomUUID()));
+          return;
+        }
+        if (event === "tool_result") {
+          updateAssistantToolTrace(messageId, makeToolResultTrace(rawData as ChatStreamToolResult, crypto.randomUUID()));
+          return;
+        }
+        if (event === "delta") {
+          const data = rawData as ChatStreamDelta;
+          if (!data.content) return;
+          setMessages((items) =>
+            items.map((item) =>
+              item.id === messageId ? { ...item, content: item.content + data.content, responsePending: true } : item
+            )
+          );
+          return;
+        }
+        if (event === "final") {
+          const data = rawData as ChatStreamFinal;
+          setMessages((items) =>
+            items.map((item) =>
+              item.id === messageId
+                ? {
+                    ...item,
+                    content: data.answer,
+                    route: data.route,
+                    toolCalls: data.tool_calls,
+                    traceItems: finalizedTraceItems(data.agent_events, item.traceItems),
+                    messageId: data.message_id,
+                    traceCollapsed: true,
+                    responsePending: false,
+                    planStatus: data.route === "error" ? "error" : "done"
+                  }
+                : item
+            )
+          );
+          void loadRepoConversations(selectedRepo.id);
+        }
+      }, { signal: abortController.signal });
+    } catch (error) {
+      if (isAbortError(error)) {
+        markAssistantStopped(messageId);
+        return;
+      }
+      setMessages((items) =>
+        items.map((item) =>
+          item.id === messageId
+            ? {
+                ...item,
+                content: `执行计划失败：${getFriendlyError(error)}`,
+                planStatus: "error",
+                responsePending: false,
+                traceCollapsed: true
+              }
+            : item
+        )
+      );
+    } finally {
+      setMessages((items) =>
+        items.map((item) =>
+          item.id === messageId ? { ...item, traceCollapsed: true, responsePending: false } : item
+        )
+      );
+      finishRequest();
+    }
+  }
+
+  if (position === "hidden") return null;
+  const isEmptyConversation = messages.length === 0 || (messages.length === 1 && messages[0]?.id.startsWith("welcome-"));
+
+  return (
+    <section aria-label={conversation.title}
+      className={`flex min-h-0 min-w-0 flex-col bg-[#fffaf6] ${position === "side" ? "col-start-2 row-span-2 row-start-1 border-l border-line" : "col-start-1 row-start-2"}`}>
+      {position === "side" && (
+        <header className="flex items-center gap-2 border-b border-line bg-white px-4 py-3">
+          <Columns2 className="h-4 w-4 shrink-0 text-accent" />
+          <h2 className="min-w-0 flex-1 truncate font-semibold">{conversation.title}</h2>
+          <button className="rounded p-1 text-slate-500 hover:bg-panel" title="关闭分屏，恢复工作区" onClick={onClose}>
+            <X className="h-4 w-4" />
+          </button>
+        </header>
+      )}
+      <div ref={chatScrollRef} className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+        <div className="flex w-full flex-col gap-4">
+          {messages.map((item) => {
+            const isWelcome = item.id.startsWith("welcome-");
+            const traceItems = item.traceItems ?? [];
+            const failedTools = (item.toolCalls ?? []).filter((call) => call.status === "error");
+            const failedToolTitle = failedTools.map((call) => `${call.tool_name}: ${call.error ?? "failed"}`).join("\n");
+            return (
+              <div key={item.id} className={`flex ${item.role === "user" ? "justify-end" : "justify-start"}`}>
+                <div
+                  className={`${isWelcome ? "w-full max-w-none rounded-md" : "max-w-[80%] rounded-2xl"} px-4 py-3 text-sm leading-7 shadow-sm ${
+                    item.role === "user" ? "bg-[#ffd9ca] text-slate-800" : "border border-line bg-white text-slate-700"
+                  }`}
+                >
+                  {item.role === "assistant" ? (
+                    <>
+                      {item.workflowPlan && (
+                        <WorkflowPlanCard
+                          plan={item.workflowPlan}
+                          status={item.planStatus ?? "ready"}
+                          disabled={loading || Boolean(item.responsePending) || item.planStatus === "done"}
+                          onExecute={() => executeWorkflowPlan(item.id)}
+                        />
+                      )}
+                      {item.content.trim() ? (
+                        <div className={item.workflowPlan ? "mt-3" : ""}>
+                          <MarkdownMessage content={item.content} />
+                        </div>
+                      ) : traceItems.length === 0 ? (
+                        <div className="text-slate-500">Agent 正在分析...</div>
+                      ) : null}
+                    </>
+                  ) : (
+                    <div className="whitespace-pre-wrap">{item.content}</div>
+                  )}
+                  {item.route && (
+                    <div className="mt-3 flex flex-wrap gap-2 border-t border-line pt-2 text-xs text-slate-500">
+                      <span>route: {item.route}</span>
+                      <span>tools: {item.toolCalls?.length ?? 0}</span>
+                      {failedTools.length > 0 && (
+                        <span className="text-rose-600" title={failedToolTitle}>
+                          failed: {failedTools.length}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {item.role === "assistant" && item.compressionStats && Object.keys(item.compressionStats).length > 0 && (
+                    <ContextDiagnostics
+                      compressionStats={item.compressionStats}
+                      progressiveCompaction={item.progressiveCompaction ?? {}}
+                      modelUsage={item.modelUsage ?? []}
+                      contextDiagnostics={item.contextDiagnostics ?? {}}
+                      collapsed={item.contextCollapsed !== false}
+                      onToggle={() => toggleContextDiagnostics(item.id)}
+                    />
+                  )}
+                  {item.role === "assistant" && traceItems.length > 0 && (
+                    <div className="mt-3">
+                      <ChatTraceInline
+                        traceItems={traceItems}
+                        collapsed={item.responsePending ? false : Boolean(item.traceCollapsed)}
+                        responsePending={Boolean(item.responsePending)}
+                        onToggle={() => toggleAssistantTrace(item.id)}
+                      />
+                    </div>
+                  )}
+                  {item.role === "assistant" && item.responsePending && (traceItems.length > 0 || item.content.trim()) && (
+                    <div className="mt-3 flex items-center gap-2 rounded-md border border-teal-100 bg-teal-50 px-3 py-2 text-xs text-slate-600">
+                      <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-accent" />
+                      <span>Agent 正在回复，工具结果已收集，正在整理最终回答...</span>
+                    </div>
+                  )}
+                  {item.role === "assistant" && item.messageId && !item.responsePending && selectedRepo && selectedConversation && (
+                    <FeedbackControls
+                      repoId={selectedRepo.id}
+                      conversationId={selectedConversation.id}
+                      messageId={item.messageId}
+                      initialFeedback={item.feedback}
+                      onSaved={(feedback) =>
+                        setMessages((current) =>
+                          current.map((message) => (message.id === item.id ? { ...message, feedback } : message))
+                        )
+                      }
+                    />
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          {readingHistory && <p className="text-sm text-slate-500">加载会话中…</p>}
+          {isEmptyConversation && !readingHistory && indexPrompt}
+          {startError && <p role="alert" className="text-sm text-rose-700">{startError}</p>}
+        </div>
+      </div>
+
+      <div className="border-t border-line bg-white/90 p-4">
+        <div className="w-full">
+          {(promptSuggestions.length > 0 || loadingPrompts) && (
+            <div className="mb-3 flex items-center gap-2">
+              <div ref={promptRowRef} className="relative min-w-0 flex-1 overflow-hidden">
+                <div className="flex min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap">
+                {loadingPrompts && promptSuggestions.length === 0 && (
+                  <span className="shrink-0 rounded-full border border-line bg-panel px-3 py-1.5 text-xs text-slate-500">
+                    推荐生成中{promptLoadingDots}
+                  </span>
+                )}
+                {promptSuggestions.slice(0, visiblePromptCount).map((prompt) => (
+                  <button
+                    key={prompt}
+                    onClick={() => askAgent(prompt)}
+                    disabled={readingHistory || loading || loadingPrompts}
+                    className="max-w-full shrink-0 truncate rounded-full border border-line bg-panel px-3 py-1.5 text-xs text-slate-600 transition hover:border-teal-200 hover:bg-teal-50 disabled:opacity-60"
+                    title={prompt}
+                  >
+                    {prompt}
+                  </button>
+                ))}
+                </div>
+                <div
+                  ref={promptMeasureRef}
+                  className="pointer-events-none invisible absolute -left-[9999px] top-0 flex items-center gap-2 whitespace-nowrap"
+                  aria-hidden="true"
+                >
+                  {promptSuggestions.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      data-prompt-chip-measure
+                      className="shrink-0 rounded-full border border-line bg-panel px-3 py-1.5 text-xs text-slate-600"
+                      tabIndex={-1}
+                    >
+                      {prompt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {promptSuggestions.length > 0 && (
+                <button
+                  onClick={refreshPromptSuggestions}
+                  disabled={readingHistory || loading || loadingPrompts}
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-line bg-white text-slate-500 transition hover:border-teal-200 hover:bg-teal-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  title="刷新推荐提示语"
+                  aria-label="刷新推荐提示语"
+                >
+                  <RefreshCw className={`h-4 w-4 ${loadingPrompts ? "animate-spin" : ""}`} />
+                </button>
+              )}
+            </div>
+          )}
+          <div className="flex items-stretch gap-3">
+            <textarea
+              className={`max-h-40 min-h-[5.5rem] min-w-0 flex-1 resize-none rounded-md border bg-white px-3 py-3 text-sm leading-6 outline-none transition focus:border-teal-500 focus:ring-2 focus:ring-teal-100 ${
+                planMode ? "border-teal-200" : "border-line"
+              }`}
+              value={message}
+              onChange={event => {
+                setMessage(event.target.value);
+                if (!loading) onActivity("retained");
+              }}
+              placeholder="输入消息，询问当前代码仓..."
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  if (!loading && !readingHistory) {
+                    planMode ? createWorkflowPlan() : askAgent();
+                  }
+                }
+              }}
+            />
+            <div className="flex w-12 shrink-0 flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => { onActivity("retained"); setPlanMode(value => !value); }}
+                disabled={loading}
+                aria-pressed={planMode}
+                className={`inline-flex h-8 w-12 items-center justify-center rounded-md border transition disabled:opacity-60 ${
+                  planMode
+                    ? "border-teal-600 bg-teal-600 text-white shadow-sm"
+                    : "border-line bg-white text-slate-500 hover:border-teal-200 hover:bg-teal-50"
+                }`}
+                title={planMode ? "切换到对话模式" : "切换到计划模式"}
+              >
+                <ListTodo className="h-4 w-4" />
+              </button>
+              <button
+                onClick={() => (loading ? stopAgentResponse() : planMode ? createWorkflowPlan() : askAgent())}
+                disabled={readingHistory || (!loading && !message.trim())}
+                className="inline-flex min-h-12 flex-1 items-center justify-center rounded-md bg-accent text-white transition hover:bg-teal-700 disabled:opacity-60"
+                title={loading ? "停止响应" : "发送"}
+              >
+                {loading ? <Square className="h-4 w-4 fill-current" /> : <Send className="h-5 w-5" />}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   );
 }
 
