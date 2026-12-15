@@ -11,7 +11,8 @@ const navItems = [
   { href: "/workspaces", label: "团队工作区" },
   { href: "/reports", label: "研发周报" },
   { href: "/code-graph", label: "Code Graph" },
-  { href: "/evals", label: "Evals" }
+  { href: "/evals", label: "Evals" },
+  { href: "/settings", label: "模型设置" }
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {

@@ -429,6 +429,7 @@ export default function EvalsPage() {
         <div className="rounded-md border border-line bg-white p-5">
           <div className="flex items-center gap-2 text-sm font-semibold text-ink">
             <Gauge className="h-4 w-4 text-teal-700" />评测配置
+            <Link href="/settings" className="ml-auto text-sm font-medium text-accent hover:underline">模型设置</Link>
           </div>
           <label className="mt-4 block text-sm font-medium text-slate-700">
             仓库知识上下文
