@@ -2,7 +2,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 
 class RepoConnectRequest(BaseModel):
@@ -38,6 +38,17 @@ class RepoResponse(BaseModel):
     updated_at: datetime | None = None
 
     model_config = {"from_attributes": True}
+
+
+class RepoSettingsResponse(RepoResponse):
+    has_access_token: bool
+
+
+class RepoSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    local_path: str | None = None
+    token: SecretStr | None = None
 
 
 class RepoConnectResponse(BaseModel):
