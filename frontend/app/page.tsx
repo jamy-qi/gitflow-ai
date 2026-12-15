@@ -41,6 +41,7 @@ import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { apiDelete, apiGet, apiPost, apiPostStream, apiUpload } from "@/lib/api";
 import type { Repository } from "@/lib/types";
 import { FeedbackControls, type ChatFeedbackRecord } from "@/components/feedback-controls";
+import { ProjectSettingsDialog } from "@/components/project-settings-dialog";
 
 type Issue = {
   id: string;
@@ -945,6 +946,7 @@ export default function DashboardPage() {
   const [hiddenGraphRelations, setHiddenGraphRelations] = useState<Record<string, boolean>>({});
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [isAddProjectOpen, setIsAddProjectOpen] = useState(false);
+  const [projectSettingsRepo, setProjectSettingsRepo] = useState<Repository | null>(null);
   const [projectSource, setProjectSource] = useState<AddProjectSource>("remote");
   const [projectUrl, setProjectUrl] = useState("");
   const [projectLocalPath, setProjectLocalPath] = useState("");
@@ -2175,9 +2177,11 @@ export default function DashboardPage() {
                   <Columns2 className="h-4 w-4" />并排新会话
                 </button>
               )}
-              <button onClick={openAddProject} className="text-xs text-accent hover:underline">
-                管理项目
-              </button>
+              {selectedRepo && (
+                <button onClick={() => setProjectSettingsRepo(selectedRepo)} className="text-xs text-accent hover:underline">
+                  管理项目
+                </button>
+              )}
             </div>
           </div>
           <div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-6">
@@ -2449,6 +2453,17 @@ export default function DashboardPage() {
         }))}
 
       </section>
+      {projectSettingsRepo && (
+        <ProjectSettingsDialog
+          key={projectSettingsRepo.id}
+          repo={projectSettingsRepo}
+          onClose={() => setProjectSettingsRepo(null)}
+          onSynced={async () => {
+            const repoId = projectSettingsRepo.id;
+            await Promise.all([loadRepos(), loadRepoData(repoId), loadProjectIndexState(repoId), loadKnowledgeGraph(repoId)]);
+          }}
+        />
+      )}
       {isAddProjectOpen && (
         <AddProjectOverlay
           source={projectSource}

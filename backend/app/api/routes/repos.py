@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from uuid import UUID
 
+import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -16,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.db.models import ActionDraft, AgentRun, AgentTaskRun, AgentWorkflowRun, AnalysisResult, AuditLog, ChatFeedback, ChatMessage, ChatSession, CodeRelation, CodeSymbol, Conversation, ConversationMemory, Document, EvidenceItem, Issue, KnowledgeBaseConfig, KnowledgeGraphEdge, KnowledgeSourceDocument, MemoryCandidate, PRFile, PRReviewComment, ProjectIndexState, PullRequest, RecallEvent, Repository, RetrievalTestRun, ThreadMemory, WorkflowRun, Workspace
 from app.db.session import get_db
 from app.db.concurrency import run_blocking
-from app.schemas.repos import RepoConnectRequest, RepoConnectResponse, RepoResponse, RepoSyncRequest, RepoSyncResponse
+from app.schemas.repos import RepoConnectRequest, RepoConnectResponse, RepoResponse, RepoSettingsResponse, RepoSettingsUpdate, RepoSyncRequest, RepoSyncResponse
 from app.core.config import settings
 from app.core.security import encrypt_token
 from app.services.github.client import GitHubClient
@@ -286,6 +287,79 @@ async def list_repos(db: Session = Depends(get_db)) -> list[Repository]:
         .order_by(Repository.updated_at.desc())
         .all()
     )
+
+
+def _repo_settings(repo: Repository) -> RepoSettingsResponse:
+    data = RepoResponse.model_validate(repo).model_dump()
+    # Existing checkouts may have HTTPS credentials in their Git origin.
+    clone_url = repo.clone_url
+    if clone_url and clone_url.startswith(("http://", "https://")):
+        parts = urlparse(clone_url)
+        data["clone_url"] = parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
+    return RepoSettingsResponse(**data, has_access_token=bool(repo.github_token_encrypted))
+
+
+def _configurable_repo(db: Session, repo_id: UUID) -> Repository:
+    repo = db.get(Repository, repo_id)
+    if repo is None or repo.provider not in SUPPORTED_CONNECT_PROVIDERS:
+        raise HTTPException(status_code=404, detail="未找到可配置的 Git 仓库。")
+    return repo
+
+
+@router.get("/{repo_id}/settings", response_model=RepoSettingsResponse)
+def get_repo_settings(repo_id: UUID, db: Session = Depends(get_db)) -> RepoSettingsResponse:
+    return _repo_settings(_configurable_repo(db, repo_id))
+
+
+@router.patch("/{repo_id}/settings", response_model=RepoSettingsResponse)
+async def update_repo_settings(
+    repo_id: UUID, payload: RepoSettingsUpdate, db: Session = Depends(get_db)
+) -> RepoSettingsResponse:
+    repo = _configurable_repo(db, repo_id)
+    local_path = _clean_text(payload.local_path)
+    checkout_path = None
+    if local_path and local_path != repo.local_path:
+        checkout_path, remote = await run_blocking(_inspect_local_repository, local_path)
+        if repo.provider == "github":
+            hosts = GITHUB_HOSTS
+        else:
+            remote_host = _parse_git_remote_url(repo.clone_url).host if repo.clone_url else None
+            hosts = {remote_host or urlparse(repo.api_base_url or "").hostname}
+        if remote.host not in hosts or f"{remote.owner}/{remote.repo}".casefold() != repo.full_name.casefold():
+            raise HTTPException(status_code=400, detail="本地路径指向另一个仓库。请检查 Git origin，或通过「添加项目」接入它。")
+
+    token = _clean_text(payload.token.get_secret_value()) if payload.token else None
+    remote_id = None
+    if token:
+        if not token.isascii() or any(char.isspace() or not char.isprintable() for char in token):
+            raise HTTPException(status_code=400, detail="Access Token 的格式不正确。")
+        try:
+            remote_data = await GitHubClient(token, repo.api_base_url).get_repo(repo.owner, repo.name)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            raise HTTPException(
+                status_code=400 if status in {401, 403, 404} else 502,
+                detail=f"无法验证仓库访问权限（HTTP {status}），请检查 Token 和仓库权限。",
+            ) from None
+        except (httpx.RequestError, ValueError):
+            raise HTTPException(status_code=502, detail="无法验证仓库访问权限，请检查网络后重试。") from None
+        remote_id = remote_data.get("id")
+        if repo.github_id and remote_id and remote_id != repo.github_id:
+            raise HTTPException(status_code=409, detail="远端仓库与原项目不一致，请通过「添加项目」接入。")
+
+    if checkout_path:
+        repo.local_path = str(checkout_path)
+        repo.checkout_mode = "local"
+    elif "local_path" in payload.model_fields_set and local_path is None:
+        repo.local_path = None
+        repo.checkout_mode = "managed"
+    if token:
+        repo.github_token_encrypted = encrypt_token(token, settings.token_encryption_key)
+        if remote_id:
+            repo.github_id = remote_id
+    db.commit()
+    db.refresh(repo)
+    return _repo_settings(repo)
 
 
 # 接受本次选择的数据源与主记录总量上限，调用统一 sync_repository，而不另写同步算法。
