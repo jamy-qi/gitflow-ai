@@ -1302,6 +1302,29 @@ class SessionSealer:
             tool_calls,
         )
         fallback_digest = str(fallback_update.get("summary") or "")
+        # 模型抽取记忆可能耗时数十秒。先完成等待，再把助手消息和封存记录写入同一事务，
+        # 让其他会话在此期间仍能取得 SQLite 写锁。
+        errors: list[str] = []
+        memory_update = fallback_update
+        digest = fallback_digest
+        try:
+            memory_update = await self._build_memory_update(
+                user_message.content,
+                assistant_message.content,
+                route,
+                tool_calls,
+                fallback_digest,
+                repo_id=repo.id if repo else None,
+                conversation_id=conversation.id if conversation else None,
+            )
+            digest = str(memory_update.pop("_digest", "") or memory_update.get("summary") or fallback_digest)
+        except Exception as exc:  # model/network failures must not invalidate the completed chat turn
+            errors.append(f"memory_extraction_failed: {exc}")
+            memory_update = fallback_update
+            digest = fallback_digest
+
+        self.db.add(assistant_message)
+        self.db.flush()
         session = ChatSession(
             repo_id=repo.id if repo else None,
             conversation_id=conversation.id if conversation else None,
@@ -1329,25 +1352,6 @@ class SessionSealer:
         )
         self.db.add(session)
         self.db.flush()
-
-        errors: list[str] = []
-        memory_update = fallback_update
-        digest = fallback_digest
-        try:
-            memory_update = await self._build_memory_update(
-                user_message.content,
-                assistant_message.content,
-                route,
-                tool_calls,
-                fallback_digest,
-                repo_id=repo.id if repo else None,
-                conversation_id=conversation.id if conversation else None,
-            )
-            digest = str(memory_update.pop("_digest", "") or memory_update.get("summary") or fallback_digest)
-        except Exception as exc:  # model/network failures must not invalidate the completed chat turn
-            errors.append(f"memory_extraction_failed: {exc}")
-            memory_update = fallback_update
-            digest = fallback_digest
 
         try:
             with self.db.begin_nested():

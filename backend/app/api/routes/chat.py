@@ -954,6 +954,7 @@ def _persist_engineering_workflow(
     repo: Repository | None,
     conversation: Conversation | None,
     report: dict[str, Any],
+    workflow_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
     spec = report.get("spec") or {}
     task_by_id = {
@@ -962,6 +963,7 @@ def _persist_engineering_workflow(
         if isinstance(task, dict) and task.get("id")
     }
     workflow = AgentWorkflowRun(
+        id=workflow_id or uuid.uuid4(),
         repo_id=repo.id if repo else None,
         conversation_id=conversation.id if conversation else None,
         goal=str(spec.get("goal") or ""),
@@ -1615,7 +1617,6 @@ async def _conversation_plan_execute_sse(payload: ChatPlanExecuteRequest, db: Se
     compaction_stats = await ProgressiveContextManager(db).ensure_headroom(repo, conversation, payload.message)
     if compaction_stats.get("attempted"):
         db.commit()
-    message_store = MessageStore(db)
     user_message, assembled = await run_blocking(_prepare_chat_evidence, db, repo, conversation, payload.message)
     context = {
         **_client_context(payload.context),
@@ -1643,7 +1644,7 @@ async def _conversation_plan_execute_sse(payload: ChatPlanExecuteRequest, db: Se
         )
         workflow_context, task_runners = _build_engineering_workflow_runtime(repo, db, payload.message, context)
         report = await WorkflowOrchestrator(task_runners).run_spec(spec, workflow_context)
-        workflow_run_id = _persist_engineering_workflow(db, repo, conversation, report)
+        workflow_run_id = uuid.uuid4()
         report["metrics"]["workflow_run_id"] = str(workflow_run_id)
         for event in _workflow_execution_trace_events(report, workflow_tool_id):
             yield encode_sse(event)
@@ -1656,7 +1657,7 @@ async def _conversation_plan_execute_sse(payload: ChatPlanExecuteRequest, db: Se
         for index in range(0, len(result["answer"]), 48):
             yield encode_sse({"event": "delta", "data": {"content": result["answer"][index : index + 48]}})
 
-        assistant_message = message_store.append(
+        assistant_message = ChatMessage(
             repo_id=repo.id,
             conversation_id=conversation.id,
             role="assistant",
@@ -1672,9 +1673,6 @@ async def _conversation_plan_execute_sse(payload: ChatPlanExecuteRequest, db: Se
                 "progressive_compaction": compaction_stats,
             },
         )
-        result["message_id"] = str(assistant_message.id)
-        db.add(AgentRun(id=run_id, repo_id=repo.id, conversation_id=conversation.id, user_message=payload.message, route=result["route"], tool_calls=result["tool_calls"], final_answer=result["answer"], status="success"))
-        touch_conversation(db, conversation, user_message=payload.message, increment=2)
         await SessionSealer(db).seal(
             repo=repo,
             conversation=conversation,
@@ -1686,13 +1684,17 @@ async def _conversation_plan_execute_sse(payload: ChatPlanExecuteRequest, db: Se
             model_usage=result.get("model_usage", []),
             context_diagnostics=result.get("context_diagnostics", {}),
         )
+        _persist_engineering_workflow(db, repo, conversation, report, workflow_run_id)
+        result["message_id"] = str(assistant_message.id)
+        db.add(AgentRun(id=run_id, repo_id=repo.id, conversation_id=conversation.id, user_message=payload.message, route=result["route"], tool_calls=result["tool_calls"], final_answer=result["answer"], status="success"))
+        touch_conversation(db, conversation, user_message=payload.message, increment=2)
         db.commit()
         yield encode_sse({"event": "final", "data": result})
     except Exception as exc:
         db.rollback()
         run_id = uuid.uuid4()
         answer = f"执行计划失败：{exc}"
-        assistant_message = message_store.append(
+        assistant_message = ChatMessage(
             repo_id=repo.id,
             conversation_id=conversation.id,
             role="assistant",
@@ -1701,8 +1703,6 @@ async def _conversation_plan_execute_sse(payload: ChatPlanExecuteRequest, db: Se
             tool_calls=[],
             meta={"run_id": str(run_id), "error": str(exc)},
         )
-        db.add(AgentRun(id=run_id, repo_id=repo.id, conversation_id=conversation.id, user_message=payload.message, route="error", tool_calls=[], final_answer=answer, status="error"))
-        touch_conversation(db, conversation, user_message=payload.message, increment=2)
         await SessionSealer(db).seal(
             repo=repo,
             conversation=conversation,
@@ -1712,6 +1712,8 @@ async def _conversation_plan_execute_sse(payload: ChatPlanExecuteRequest, db: Se
             tool_calls=[],
             agent_events=[],
         )
+        db.add(AgentRun(id=run_id, repo_id=repo.id, conversation_id=conversation.id, user_message=payload.message, route="error", tool_calls=[], final_answer=answer, status="error"))
+        touch_conversation(db, conversation, user_message=payload.message, increment=2)
         db.commit()
         yield encode_sse(
             {
@@ -1742,7 +1744,6 @@ async def _conversation_response(payload: ChatRequest, db: Session) -> dict[str,
     compaction_stats = await ProgressiveContextManager(db).ensure_headroom(repo, conversation, payload.message)
     if compaction_stats.get("attempted"):
         db.commit()
-    message_store = MessageStore(db)
     user_message, assembled = await run_blocking(_prepare_chat_evidence, db, repo, conversation, payload.message)
     context = {
         **_client_context(payload.context),
@@ -1761,8 +1762,7 @@ async def _conversation_response(payload: ChatRequest, db: Session) -> dict[str,
     result["run_id"] = str(run_id)
     result["compression_stats"] = assembled.compression_stats
     result["progressive_compaction"] = compaction_stats
-    assistant_message: ChatMessage | None = None
-    assistant_message = message_store.append(
+    assistant_message = ChatMessage(
         repo_id=repo.id,
         conversation_id=conversation.id,
         role="assistant",
@@ -1778,9 +1778,6 @@ async def _conversation_response(payload: ChatRequest, db: Session) -> dict[str,
             "progressive_compaction": compaction_stats,
         },
     )
-    result["message_id"] = str(assistant_message.id)
-    db.add(AgentRun(id=run_id, repo_id=repo.id, conversation_id=conversation.id, user_message=payload.message, route=result["route"], tool_calls=result["tool_calls"], final_answer=result["answer"], status="success"))
-    touch_conversation(db, conversation, user_message=payload.message, increment=2)
     await SessionSealer(db).seal(
         repo=repo,
         conversation=conversation,
@@ -1792,6 +1789,9 @@ async def _conversation_response(payload: ChatRequest, db: Session) -> dict[str,
         model_usage=result.get("model_usage", []),
         context_diagnostics=result.get("context_diagnostics", {}),
     )
+    result["message_id"] = str(assistant_message.id)
+    db.add(AgentRun(id=run_id, repo_id=repo.id, conversation_id=conversation.id, user_message=payload.message, route=result["route"], tool_calls=result["tool_calls"], final_answer=result["answer"], status="success"))
+    touch_conversation(db, conversation, user_message=payload.message, increment=2)
     db.commit()
     return result
 
@@ -1811,7 +1811,6 @@ async def _conversation_sse(payload: ChatRequest, db: Session):
     compaction_stats = await ProgressiveContextManager(db).ensure_headroom(repo, conversation, payload.message)
     if compaction_stats.get("attempted"):
         db.commit()
-    message_store = MessageStore(db)
     # 保存原始提问，后续模型改写检索 query 不应替换用户原文。
     # 从持久历史、记忆和证据构造受预算限制的提示投影；页面完整历史和模型本轮输入不是同一列表。
     user_message, assembled = await run_blocking(_prepare_chat_evidence, db, repo, conversation, payload.message)
@@ -1836,7 +1835,7 @@ async def _conversation_sse(payload: ChatRequest, db: Session):
                 event["data"]["run_id"] = str(run_id)
                 event["data"]["compression_stats"] = assembled.compression_stats
                 event["data"]["progressive_compaction"] = compaction_stats
-                assistant_message = message_store.append(
+                assistant_message = ChatMessage(
                     repo_id=repo.id,
                     conversation_id=conversation.id,
                     role="assistant",
@@ -1853,9 +1852,6 @@ async def _conversation_sse(payload: ChatRequest, db: Session):
                     },
                 )
                 # message_id 标识持久消息，run_id 标识一次执行，两者用途不同，不能互相代替。
-                event["data"]["message_id"] = str(assistant_message.id)
-                db.add(AgentRun(id=run_id, repo_id=repo.id, conversation_id=conversation.id, user_message=payload.message, route=event["data"]["route"], tool_calls=event["data"]["tool_calls"], final_answer=event["data"]["answer"], status="success"))
-                touch_conversation(db, conversation, user_message=payload.message, increment=2)
                 await SessionSealer(db).seal(
                     repo=repo,
                     conversation=conversation,
@@ -1867,6 +1863,9 @@ async def _conversation_sse(payload: ChatRequest, db: Session):
                     model_usage=event["data"].get("model_usage", []),
                     context_diagnostics=event["data"].get("context_diagnostics", {}),
                 )
+                event["data"]["message_id"] = str(assistant_message.id)
+                db.add(AgentRun(id=run_id, repo_id=repo.id, conversation_id=conversation.id, user_message=payload.message, route=event["data"]["route"], tool_calls=event["data"]["tool_calls"], final_answer=event["data"]["answer"], status="success"))
+                touch_conversation(db, conversation, user_message=payload.message, increment=2)
                 # 助手消息、运行轨迹、会话计数和封存结果一并提交后，再向客户端交付这一条 final。
                 db.commit()
             # 把本次单个业务事件编码成 SSE；已发出的中间文本不代表事务已提交，也不能被之后 rollback 收回。
@@ -1886,7 +1885,7 @@ async def _conversation_sse(payload: ChatRequest, db: Session):
                 "citations": [],
             },
         }
-        assistant_message = message_store.append(
+        assistant_message = ChatMessage(
             repo_id=repo.id,
             conversation_id=conversation.id,
             role="assistant",
@@ -1895,9 +1894,6 @@ async def _conversation_sse(payload: ChatRequest, db: Session):
             tool_calls=[],
             meta={"run_id": str(run_id), "error": str(exc)},
         )
-        failed_event["data"]["message_id"] = str(assistant_message.id)
-        db.add(AgentRun(id=run_id, repo_id=repo.id, conversation_id=conversation.id, user_message=payload.message, route="error", tool_calls=[], final_answer=answer, status="error"))
-        touch_conversation(db, conversation, user_message=payload.message, increment=2)
         await SessionSealer(db).seal(
             repo=repo,
             conversation=conversation,
@@ -1907,6 +1903,9 @@ async def _conversation_sse(payload: ChatRequest, db: Session):
             tool_calls=[],
             agent_events=[],
         )
+        failed_event["data"]["message_id"] = str(assistant_message.id)
+        db.add(AgentRun(id=run_id, repo_id=repo.id, conversation_id=conversation.id, user_message=payload.message, route="error", tool_calls=[], final_answer=answer, status="error"))
+        touch_conversation(db, conversation, user_message=payload.message, increment=2)
         db.commit()
         yield encode_sse(failed_event)
 

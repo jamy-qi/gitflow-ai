@@ -95,6 +95,53 @@ def stub_github(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_second_conversation_can_finish_while_first_is_extracting_memory(database, monkeypatch):
+    _, factory, (repo_id, first_id) = database
+    with factory() as db:
+        second = Conversation(repo_id=repo_id, title="Second")
+        db.add(second)
+        db.commit()
+        second_id = second.id
+
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    class Answer:
+        async def run_stream(self, payload, context):
+            yield {"event": "final", "data": {
+                "answer": "answer " + payload["message"], "route": "conversation", "tool_calls": [],
+            }}
+
+    async def extract(self, user_message, *_args, **_kwargs):
+        if user_message == "first":
+            waiting.set()
+            await release.wait()
+        return {"summary": user_message}
+
+    monkeypatch.setattr(chat, "ChatAgent", Answer)
+    monkeypatch.setattr(chat.SessionSealer, "_build_memory_update", extract)
+
+    async def send(conversation_id, message):
+        with factory() as db:
+            payload = ChatRequest(repo_id=repo_id, conversation_id=conversation_id, message=message)
+            return [event async for event in chat._conversation_sse(payload, db)]
+
+    first = asyncio.create_task(send(first_id, "first"))
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+        await asyncio.wait_for(send(second_id, "second"), timeout=5)
+    finally:
+        release.set()
+        await first
+
+    with factory() as db:
+        for conversation_id, message in [(first_id, "first"), (second_id, "second")]:
+            rows = db.query(chat.ChatMessage).filter_by(conversation_id=conversation_id).all()
+            assert sorted((row.role, row.content) for row in rows) == [
+                ("assistant", "answer " + message), ("user", message),
+            ]
+
+
+@pytest.mark.asyncio
 async def test_eval_and_normal_chat_complete_without_mutating_shared_evidence(database, monkeypatch):
     engine, factory, (repo_id, conversation_id) = database
     entered, finish = asyncio.Event(), asyncio.Event()
