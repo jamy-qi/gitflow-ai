@@ -1464,7 +1464,7 @@ class ChatAgent(BaseAgent):
 
     def _tool_description(self, name: str, context: dict[str, Any] | None = None) -> str:
         descriptions = {
-            "devflow_search_evidence": "MCP 记忆工具。搜索持久记忆、会话摘要、仓库证据、Issue、PR、CI 和 Agent 运行记录。",
+            "devflow_search_evidence": "MCP 记忆工具。搜索持久记忆、会话摘要、仓库证据、Issue、PR、CI 和 Agent 运行记录。按 Issue 编号查询时传 issue_number（如 Issue #4 传 4）可精确返回标题和正文。",
             "devflow_get_thread_context": "MCP 记忆工具。跨压缩边界读取当前仓库会话的完整原始聊天转录，支持消息 UUID 和字符偏移分页。",
             "devflow_read_session_events": (
                 "MCP 记忆工具。读取已封存的会话摘要、原始消息和工具事件。"
