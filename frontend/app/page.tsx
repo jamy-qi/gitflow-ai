@@ -3826,7 +3826,7 @@ function ChatTraceInline({
 // 把回答 Markdown 交给既有渲染器，不自行执行回答里的脚本/命令；外部内容仍需遵守渲染器安全边界。
 function MarkdownMessage({ content }: { content: string }) {
   return (
-    <div className="markdown-body">
+    <div className="markdown-body chat-markdown">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{

@@ -35,6 +35,17 @@ pre {
   gap: 0.65rem;
 }
 
+.chat-markdown {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+.chat-markdown pre {
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
 .markdown-body :where(p, ul, ol, pre, blockquote, table) {
   margin: 0;
 }
