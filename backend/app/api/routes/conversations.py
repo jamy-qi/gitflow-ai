@@ -23,9 +23,8 @@ def _repo_or_404(db: Session, repo_id: uuid.UUID) -> Repository:
 @router.get("/{repo_id}/conversations", response_model=list[ConversationResponse])
 async def get_conversations(repo_id: uuid.UUID, db: Session = Depends(get_db)) -> list[Any]:
     _repo_or_404(db, repo_id)
-    conversations = list_conversations(db, repo_id)
-    db.commit()
-    return conversations
+    # 列表接口只读，不提交事务；会话创建/删除/回填由写路径和启动迁移负责。
+    return list_conversations(db, repo_id)
 
 
 @router.post("/{repo_id}/conversations", response_model=ConversationResponse)

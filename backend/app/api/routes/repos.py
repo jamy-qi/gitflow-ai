@@ -21,6 +21,7 @@ from app.core.config import settings
 from app.core.security import encrypt_token
 from app.services.github.client import GitHubClient
 from app.services.code_analysis import sync_repository_code_analysis_by_id
+from app.services.conversations import ensure_default_conversation
 from app.services.rag.vector_store import delete_milvus_documents
 from app.services.repos_sync import sync_repository
 
@@ -236,6 +237,9 @@ async def connect_repo(payload: RepoConnectRequest, background_tasks: Background
     repo.local_path = str(checkout_path) if checkout_path else None
     repo.checkout_mode = checkout_mode
     repo.github_id = repo_data.get("id")
+    db.flush()
+    # 默认会话只在写路径（接入仓库/启动迁移）创建，GET 会话列表保持纯读，避免并发轮询触发写锁。
+    ensure_default_conversation(db, repo.id)
     db.commit()
     db.refresh(repo)
     sync_result: RepoSyncResponse | None = None
