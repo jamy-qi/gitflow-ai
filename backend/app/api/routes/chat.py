@@ -575,6 +575,7 @@ class WorkflowTargetResolutionError(ValueError):
 _WORKFLOW_TARGET_PATTERNS: dict[str, tuple[str, ...]] = {
     "issue": (
         r"(?<![A-Za-z0-9_])issue(?![A-Za-z0-9_])\s*(?:#|＃|no\.?|number|id)?\s*(\d+)",
+        r"(?<![A-Za-z0-9_])issue\s*(\d+)(?![A-Za-z0-9_])",
         r"(?:工单|议题)\s*(?:#|＃|编号)?\s*(\d+)",
     ),
     "pull_request": (
@@ -607,6 +608,21 @@ def _requested_workflow_target_number(message: str, target_type: str) -> int | N
             f"一次工作流只能为一个 {_WORKFLOW_TARGET_LABELS[target_type]} 建立明确 claim；检测到多个目标：{references}。"
         )
     return next(iter(numbers), None)
+
+
+# 对话工具既要接受模型显式传入的 issue_number，也要能从原始提问（如 issue1 / Issue #1）解析编号。
+# 显式编号缺失或格式非法时抛错，由上层报明确错误，绝不静默回退到最新 Issue。
+def _explicit_issue_number(input_data: dict[str, Any]) -> int | None:
+    raw_number = input_data.get("issue_number")
+    if raw_number is not None and str(raw_number).strip():
+        text = str(raw_number).strip().lstrip("#＃")
+        if not text.isdigit():
+            raise WorkflowTargetResolutionError(f"issue_number 不是有效编号：{raw_number}")
+        return int(text)
+    message = str(input_data.get("message") or input_data.get("query") or "").strip()
+    if not message:
+        return None
+    return _requested_workflow_target_number(message, "issue")
 
 
 # 用户显式提到 Issue/PR 编号时，在当前仓库候选中精确定位该编号。
@@ -894,6 +910,8 @@ def _build_engineering_workflow_runtime(
             mode="hybrid",
             metadata={"route": "workflow_rag_task", "task_id": task.id},
         )
+        # 工作流后续任务与封存阶段还有模型等待，先提交观察日志避免长事务占用写锁。
+        _commit_tool_transaction(db)
         return WorkflowTaskResult(
             task_id=task.id,
             agent_name=task.agent_name,
@@ -1177,6 +1195,8 @@ def _build_conversation_tools(repo: Repository | None, conversation: Conversatio
                 "query_rewritten": bool(original_message and query != original_message),
             },
         )
+        # RecallEvent 是独立观察日志，立即提交释放 SQLite 写锁，不能在后续模型流式等待期间一直持有。
+        _commit_tool_transaction(db)
         return {
             "route": "semantic_search",
             "tool_calls": [
@@ -1210,16 +1230,36 @@ def _build_conversation_tools(repo: Repository | None, conversation: Conversatio
     async def analyze_issue(input_data: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         if repo is None:
             return await repo_health(input_data, context)
-        issue = db.query(Issue).filter(Issue.repo_id == repo.id).order_by(Issue.created_at.desc()).first()
+        requested_issue_id = str(input_data.get("issue_id") or "").strip()
+        if requested_issue_id:
+            try:
+                issue_uuid = uuid.UUID(requested_issue_id)
+            except ValueError as exc:
+                raise WorkflowTargetResolutionError(f"issue_id 不是有效 UUID：{requested_issue_id}") from exc
+            issue = db.query(Issue).filter(Issue.repo_id == repo.id, Issue.id == issue_uuid).first()
+            if issue is None:
+                raise WorkflowTargetResolutionError(f"当前仓库没有同步 Issue ID {requested_issue_id}，无法分析；不会回退到其他 Issue。")
+        else:
+            requested_number = _explicit_issue_number(input_data)
+            if requested_number is not None:
+                issue = db.query(Issue).filter(Issue.repo_id == repo.id, Issue.number == requested_number).first()
+                if issue is None:
+                    raise WorkflowTargetResolutionError(f"当前仓库没有同步 Issue #{requested_number}，无法分析；不会回退到其他 Issue。")
+            else:
+                # 未指定编号时保留旧的兼容行为：分析最新同步的 Issue。
+                issue = db.query(Issue).filter(Issue.repo_id == repo.id).order_by(Issue.created_at.desc()).first()
         if not issue:
             return {"route": "issue_analysis", "tool_calls": [], "answer": f"仓库 {repo.full_name} 还没有同步到 Issue。", "citations": []}
+        issue_id = str(issue.id)
+        issue_number_value = issue.number
+        issue_title = issue.title
         result = await IssueAgent().run(
             {
-                "id": str(issue.id),
-                "title": issue.title,
+                "id": issue_id,
+                "title": issue_title,
                 "body": issue.body,
                 "labels": issue.labels,
-                "number": issue.number,
+                "number": issue_number_value,
                 "state": issue.state,
                 "assignees": issue.assignees,
                 "author": issue.author,
@@ -1228,9 +1268,9 @@ def _build_conversation_tools(repo: Repository | None, conversation: Conversatio
         )
         return {
             "route": "issue_analysis",
-            "tool_calls": [{"tool_name": "issue_agent.analyze_issue", "arguments": {"issue_id": str(issue.id)}, "status": "success"}],
+            "tool_calls": [{"tool_name": "issue_agent.analyze_issue", "arguments": {"issue_id": issue_id, "issue_number": issue_number_value}, "status": "success"}],
             "answer": (
-                f"Issue #{issue.number} 的结论：{result['conclusion']}。\n\n"
+                f"Issue #{issue_number_value} 的结论：{result['conclusion']}。\n\n"
                 f"- 分类：{result['category']}\n"
                 f"- 优先级：{result['priority']}\n"
                 f"- 复杂度：{result['complexity']}\n"
@@ -1238,7 +1278,7 @@ def _build_conversation_tools(repo: Repository | None, conversation: Conversatio
                 f"理由：{result['conclusion_reason']}\n\n"
                 f"下一步：{_join_items(result.get('checklist') or result.get('action_items') or [], '补充复现步骤、影响范围和验收标准。')}"
             ),
-            "citations": [{"type": "issue", "id": str(issue.id), "title": issue.title}],
+            "citations": [{"type": "issue", "id": issue_id, "title": issue_title}],
         }
 
     async def analyze_pr(input_data: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
@@ -1326,6 +1366,8 @@ def _build_conversation_tools(repo: Repository | None, conversation: Conversatio
             },
             commit=False,
         )
+        # 周报文档已写入本周对话的持久产物，立即提交释放写锁，避免后续模型步骤继续占用事务。
+        _commit_tool_transaction(db)
         return {
             "route": "weekly_report",
             "tool_calls": [{"tool_name": "report_agent.generate_weekly_report", "arguments": {"repo_id": str(repo.id)}, "status": "success"}],
@@ -1383,10 +1425,13 @@ def _build_conversation_tools(repo: Repository | None, conversation: Conversatio
             request_json={"action": action, "draft_type": draft_type},
             result_json={"draft_id": str(action_draft.id)},
         )
+        action_draft_id = str(action_draft.id)
+        # 草稿与审计记录已完整落库，立即提交释放写锁；后续等待模型时不再持有未提交写事务。
+        _commit_tool_transaction(db)
         return {
             "route": "safety_draft",
-            "tool_calls": [{"tool_name": "safety_agent.classify_action_risk", "arguments": {"action": action, "draft_id": str(action_draft.id)}, "status": "success"}],
-            "answer": f"这个请求可能写入 GitHub 或发送到外部渠道，已生成待确认安全草稿。\n\n草稿 ID：{action_draft.id}\n\n{str(safety.get('draft') or draft)}",
+            "tool_calls": [{"tool_name": "safety_agent.classify_action_risk", "arguments": {"action": action, "draft_id": action_draft_id}, "status": "success"}],
+            "answer": f"这个请求可能写入 GitHub 或发送到外部渠道，已生成待确认安全草稿。\n\n草稿 ID：{action_draft_id}\n\n{str(safety.get('draft') or draft)}",
             "citations": citations,
         }
 
@@ -1399,6 +1444,8 @@ def _build_conversation_tools(repo: Repository | None, conversation: Conversatio
         report = await WorkflowOrchestrator(task_runners).run({"message": message or "Run an engineering workflow."}, workflow_context)
         workflow_run_id = _persist_engineering_workflow(db, repo, conversation, report)
         report["metrics"]["workflow_run_id"] = str(workflow_run_id)
+        # 工作流主记录与任务明细立即提交，避免后续模型轮次继续持有 SQLite 写事务。
+        _commit_tool_transaction(db)
         return _engineering_workflow_response(repo, workflow_run_id, report)
 
     return {
@@ -1417,6 +1464,12 @@ def _build_conversation_tools(repo: Repository | None, conversation: Conversatio
         "devflow_get_thread_context": get_thread_context_mcp,
         "devflow_read_session_events": read_session_events_mcp,
     }
+
+
+# 工具层在部分单元测试里会注入非 Session 替身；只有真实 Session 才提交，避免把替身当成数据库连接。
+def _commit_tool_transaction(db: Any) -> None:
+    if isinstance(db, Session):
+        db.commit()
 
 
 def _skill_runtime_context() -> dict[str, Any]:
@@ -1673,6 +1726,9 @@ async def _conversation_plan_execute_sse(payload: ChatPlanExecuteRequest, db: Se
                 "progressive_compaction": compaction_stats,
             },
         )
+        # 记忆抽取可能等待模型数十秒，先结束前面的只读/工具事务，避免持有 SQLite 锁。
+        if db.in_transaction():
+            db.commit()
         await SessionSealer(db).seal(
             repo=repo,
             conversation=conversation,
@@ -1867,6 +1923,9 @@ async def _conversation_sse(payload: ChatRequest, db: Session):
                 db.add(AgentRun(id=run_id, repo_id=repo.id, conversation_id=conversation.id, user_message=payload.message, route=event["data"]["route"], tool_calls=event["data"]["tool_calls"], final_answer=event["data"]["answer"], status="success"))
                 touch_conversation(db, conversation, user_message=payload.message, increment=2)
                 # 助手消息、运行轨迹、会话计数和封存结果一并提交后，再向客户端交付这一条 final。
+                db.commit()
+            elif db.in_transaction():
+                # 工具刚产生的写入或只读事务在事件边界立即提交，下一次模型等待前释放 SQLite 锁。
                 db.commit()
             # 把本次单个业务事件编码成 SSE；已发出的中间文本不代表事务已提交，也不能被之后 rollback 收回。
             yield encode_sse(event)

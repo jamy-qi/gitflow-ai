@@ -63,6 +63,8 @@ class GenericToolArgs(BaseModel):
     include_transcript: bool | None = Field(default=None, description="读取封存会话时是否包含原始 transcript")
     route: str | None = Field(default=None, description="仓库路由或意图")
     path: str | None = Field(default=None, description="相对工作区的文件或目录路径")
+    issue_number: int | str | None = Field(default=None, description="Issue 编号；用户指定某个 Issue 时传入，例如 Issue #1 传 1")
+    issue_id: str | None = Field(default=None, description="Issue UUID；仅在已知内部 ID 时使用，优先于 issue_number")
     pattern: str | None = Field(default=None, description="文本或 glob 模式")
     start_line: int | None = Field(default=None, description="读取文件时从第几行开始，行号从 1 开始")
     line_count: int | None = Field(default=None, description="最多读取多少行")
@@ -1474,7 +1476,7 @@ class ChatAgent(BaseAgent):
             "workspace.search_code": "在所选仓库 checkout 中搜索代码或文档文本。只读。",
             "repo_health.generate_summary": "总结当前仓库健康状态。",
             "rag.search_similar_documents": "搜索项目历史与非结构化知识，包括 Issue 描述、PR 说明与 Review 讨论、失败 CI 日志、项目文档、上传知识和已批准的长期记忆。可传入改写后的 query，并用不同 query 连续调用以补查和交叉验证。源码优先使用 workspace 工具，团队成员和实时状态使用对应结构化工具。",
-            "issue_agent.analyze_issue": "分析最新同步的 Issue。",
+            "issue_agent.analyze_issue": "分析指定编号的 Issue：用户提到 Issue 编号时传入 issue_number（如 Issue #1 传 1）；未指定时分析最新同步的 Issue。指定了编号但仓库未同步该 Issue 时会报错，不会回退到其他 Issue。",
             "pr_review_agent.analyze_pr": "分析最新同步的 PR。",
             "ci_debug_agent.analyze_workflow_run": "分析最新失败的 CI 运行。",
             "report_agent.generate_weekly_report": "生成仓库报告。",
