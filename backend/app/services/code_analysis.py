@@ -27,6 +27,8 @@ SKIP_DIRS = {
     ".svn",
     ".next",
     ".nuxt",
+    ".next-dev",
+    ".data",
     ".venv",
     "venv",
     "node_modules",
