@@ -13,6 +13,8 @@ import {
   Cable,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Columns2,
   Clock3,
   Database,
@@ -1199,6 +1201,16 @@ export default function DashboardPage() {
     }
   }
 
+  // 已有结果或后台仍在分析时只重新打开结果层，不重复请求模型；需要重跑由“重新分析”触发。
+  function openIssueAnalysis(issue: Issue) {
+    setIssueAnalysisError(null);
+    if (issueAnalysisById[issue.id] || analyzingIssueId === issue.id) {
+      setAnalysisModalIssueId(issue.id);
+      return;
+    }
+    void analyzeIssue(issue);
+  }
+
   // 按 PR ID 管理本次审查结果与轨迹；分析接口负责准备 diff/快照，页面只消费事件和最终报告。
   async function analyzePr(pr: PullRequest) {
     setAnalysisModalPrId(pr.id);
@@ -1314,6 +1326,16 @@ export default function DashboardPage() {
     }
   }
 
+  // 已有审查结果或后台仍在分析时只打开结果层，避免关闭后再次触发整轮审查。
+  function openPrAnalysis(pr: PullRequest) {
+    setPrAnalysisError(null);
+    if (prAnalysisById[pr.id] || analyzingPrId === pr.id) {
+      setAnalysisModalPrId(pr.id);
+      return;
+    }
+    void analyzePr(pr);
+  }
+
   // 按 WorkflowRun ID 发起排障并展示流式进度；不能把“分析完成”当成 CI 已重新运行成功。
   async function analyzeCi(run: WorkflowRun) {
     setAnalysisModalRunId(run.id);
@@ -1427,6 +1449,16 @@ export default function DashboardPage() {
     } finally {
       setAnalyzingRunId((current) => (current === run.id ? null : current));
     }
+  }
+
+  // 已有诊断结果或后台仍在分析时只打开结果层，避免关闭后再次触发整轮排查。
+  function openCiAnalysis(run: WorkflowRun) {
+    setCiAnalysisError(null);
+    if (ciAnalysisById[run.id] || analyzingRunId === run.id) {
+      setAnalysisModalRunId(run.id);
+      return;
+    }
+    void analyzeCi(run);
   }
 
   async function loadProjectKnowledge(repoId: string) {
@@ -2275,9 +2307,12 @@ export default function DashboardPage() {
               analyzingIssue={Boolean(selectedIssue && analyzingIssueId === selectedIssue.id)}
               analyzingPr={Boolean(selectedPr && analyzingPrId === selectedPr.id)}
               analyzingRun={Boolean(selectedRun && analyzingRunId === selectedRun.id)}
-              onAnalyzeIssue={selectedIssue ? () => analyzeIssue(selectedIssue) : undefined}
-              onAnalyzePr={selectedPr ? () => analyzePr(selectedPr) : undefined}
-              onAnalyzeRun={selectedRun ? () => analyzeCi(selectedRun) : undefined}
+              issueAnalyzed={Boolean(selectedIssue && issueAnalysisById[selectedIssue.id])}
+              prAnalyzed={Boolean(selectedPr && prAnalysisById[selectedPr.id])}
+              ciAnalyzed={Boolean(selectedRun && ciAnalysisById[selectedRun.id])}
+              onAnalyzeIssue={selectedIssue ? () => openIssueAnalysis(selectedIssue) : undefined}
+              onAnalyzePr={selectedPr ? () => openPrAnalysis(selectedPr) : undefined}
+              onAnalyzeRun={selectedRun ? () => openCiAnalysis(selectedRun) : undefined}
               onClose={() => setSelectedWorkspaceItem(null)}
             />
           )}
@@ -3863,48 +3898,18 @@ function IssueAnalysisOverlay({
   const checklist = analysis?.checklist?.length ? analysis.checklist : analysis?.action_items ?? [];
   const drafts = analysis?.drafts;
   const hasDrafts = Boolean(drafts?.clarification_comment || drafts?.task_breakdown);
-  const traceScrollRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const node = traceScrollRef.current;
-    if (!node) return;
-    node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
-  }, [traceItems]);
+  const [traceCollapsed, setTraceCollapsed] = useState(false);
 
   return (
-    <div className="absolute inset-0 z-50 grid grid-cols-1 items-center gap-3 bg-slate-950/35 p-4 backdrop-blur-sm xl:grid-cols-[280px_minmax(0,1fr)] xl:p-6">
-      <aside className="order-2 flex max-h-[28vh] min-h-0 flex-col overflow-hidden rounded-lg border border-teal-100 bg-white/95 shadow-xl xl:order-1 xl:h-[86vh] xl:max-h-[86vh]">
-        <div className="border-b border-line px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-[0.16em] text-accent">Thinking Trace</div>
-          <h3 className="mt-1 text-sm font-semibold text-ink">公开分析过程</h3>
-          <p className="mt-1 text-xs leading-5 text-slate-500">展示工具调用、证据收集和面向用户的分析摘要。</p>
-        </div>
-        <div ref={traceScrollRef} className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
-          {traceItems.length === 0 && (
-            <div className="rounded-md border border-dashed border-line bg-panel p-3 text-xs leading-5 text-slate-500">
-              点击“重新分析”后，这里会流式显示分析步骤。
-            </div>
-          )}
-          {traceItems.map((item) => (
-            <div
-              key={item.id}
-              className={`rounded-md border p-3 text-xs leading-5 shadow-sm ${
-                item.kind === "error"
-                  ? "border-rose-200 bg-rose-50 text-rose-700"
-                  : item.kind === "thinking"
-                    ? "border-teal-200 bg-teal-50/80 text-slate-700"
-                    : "border-line bg-white text-slate-600"
-              }`}
-            >
-              <div className="mb-1 flex items-center justify-between gap-2">
-                <span className="font-semibold text-ink">{item.title}</span>
-                {item.status === "running" && <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-accent" />}
-              </div>
-              {item.kind === "thinking" ? <MarkdownMessage content={item.content} /> : <div className="whitespace-pre-wrap">{item.content}</div>}
-            </div>
-          ))}
-        </div>
-      </aside>
+    <div className={`absolute inset-0 z-50 grid grid-cols-1 items-center gap-3 bg-slate-950/35 p-4 backdrop-blur-sm xl:p-6 ${traceCollapsed ? "" : "xl:grid-cols-[280px_minmax(0,1fr)]"}`}>
+      <AgentTraceAside
+        eyebrow="Thinking Trace"
+        title="公开分析过程"
+        description="展示工具调用、证据收集和面向用户的分析摘要。"
+        emptyLabel="点击“重新分析”后，这里会流式显示分析步骤。"
+        traceItems={traceItems}
+        collapsed={traceCollapsed}
+      />
 
       <div role="dialog" aria-modal="true" className="order-1 flex max-h-[86vh] min-h-0 w-full flex-col overflow-hidden rounded-lg border border-line bg-white shadow-2xl xl:order-2">
         <div className="flex items-start justify-between gap-4 border-b border-line px-5 py-4">
@@ -3915,6 +3920,15 @@ function IssueAnalysisOverlay({
             </h3>
           </div>
           <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setTraceCollapsed((value) => !value)}
+              className="inline-flex h-8 items-center gap-1 rounded-md border border-line bg-white px-2.5 text-xs text-slate-600 transition hover:bg-teal-50"
+              title={traceCollapsed ? "展开分析过程" : "收起分析过程"}
+            >
+              {traceCollapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronLeft className="h-3.5 w-3.5" />}
+              {traceCollapsed ? "展开过程" : "收起过程"}
+            </button>
             <button
               onClick={onRetry}
               disabled={loading}
@@ -4021,13 +4035,15 @@ function AgentTraceAside({
   title,
   description,
   emptyLabel,
-  traceItems
+  traceItems,
+  collapsed
 }: {
   eyebrow: string;
   title: string;
   description: string;
   emptyLabel: string;
   traceItems: IssueAnalysisTraceItem[];
+  collapsed: boolean;
 }) {
   const traceScrollRef = useRef<HTMLDivElement>(null);
 
@@ -4036,6 +4052,8 @@ function AgentTraceAside({
     if (!node) return;
     node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
   }, [traceItems]);
+
+  if (collapsed) return null;
 
   return (
     <aside className="order-2 flex max-h-[28vh] min-h-0 flex-col overflow-hidden rounded-lg border border-teal-100 bg-white/95 shadow-xl xl:order-1 xl:h-[86vh] xl:max-h-[86vh]">
@@ -4088,14 +4106,17 @@ function PRAnalysisOverlay({
   onRetry: () => void;
   onClose: () => void;
 }) {
+  const [traceCollapsed, setTraceCollapsed] = useState(false);
+
   return (
-    <div className="absolute inset-0 z-50 grid grid-cols-1 items-center gap-3 bg-slate-950/35 p-4 backdrop-blur-sm xl:grid-cols-[280px_minmax(0,1fr)] xl:p-6">
+    <div className={`absolute inset-0 z-50 grid grid-cols-1 items-center gap-3 bg-slate-950/35 p-4 backdrop-blur-sm xl:p-6 ${traceCollapsed ? "" : "xl:grid-cols-[280px_minmax(0,1fr)]"}`}>
       <AgentTraceAside
         eyebrow="Plan & Execute"
         title="PR Review 过程"
         description="展示 Review 计划、执行步骤、证据收集和合入判断。"
         emptyLabel="点击“重新分析”后，这里会流式显示 PR Review 计划和执行过程。"
         traceItems={traceItems}
+        collapsed={traceCollapsed}
       />
 
       <div role="dialog" aria-modal="true" className="order-1 flex max-h-[86vh] min-h-0 w-full flex-col overflow-hidden rounded-lg border border-line bg-white shadow-2xl xl:order-2">
@@ -4107,6 +4128,15 @@ function PRAnalysisOverlay({
             </h3>
           </div>
           <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setTraceCollapsed((value) => !value)}
+              className="inline-flex h-8 items-center gap-1 rounded-md border border-line bg-white px-2.5 text-xs text-slate-600 transition hover:bg-teal-50"
+              title={traceCollapsed ? "展开分析过程" : "收起分析过程"}
+            >
+              {traceCollapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronLeft className="h-3.5 w-3.5" />}
+              {traceCollapsed ? "展开过程" : "收起过程"}
+            </button>
             <button
               onClick={onRetry}
               disabled={loading}
@@ -4202,14 +4232,17 @@ function CIAnalysisOverlay({
   onRetry: () => void;
   onClose: () => void;
 }) {
+  const [traceCollapsed, setTraceCollapsed] = useState(false);
+
   return (
-    <div className="absolute inset-0 z-50 grid grid-cols-1 items-center gap-3 bg-slate-950/35 p-4 backdrop-blur-sm xl:grid-cols-[280px_minmax(0,1fr)] xl:p-6">
+    <div className={`absolute inset-0 z-50 grid grid-cols-1 items-center gap-3 bg-slate-950/35 p-4 backdrop-blur-sm xl:p-6 ${traceCollapsed ? "" : "xl:grid-cols-[280px_minmax(0,1fr)]"}`}>
       <AgentTraceAside
         eyebrow="Plan & Execute"
         title="CI 排查过程"
         description="展示排查计划、失败定位、日志证据和阻塞判断。"
         emptyLabel="点击“重新分析”后，这里会流式显示 CI 排查计划和执行过程。"
         traceItems={traceItems}
+        collapsed={traceCollapsed}
       />
 
       <div role="dialog" aria-modal="true" className="order-1 flex max-h-[86vh] min-h-0 w-full flex-col overflow-hidden rounded-lg border border-line bg-white shadow-2xl xl:order-2">
@@ -4219,6 +4252,15 @@ function CIAnalysisOverlay({
             <h3 className="mt-1 line-clamp-2 text-base font-semibold text-ink">{run.name}</h3>
           </div>
           <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setTraceCollapsed((value) => !value)}
+              className="inline-flex h-8 items-center gap-1 rounded-md border border-line bg-white px-2.5 text-xs text-slate-600 transition hover:bg-teal-50"
+              title={traceCollapsed ? "展开分析过程" : "收起分析过程"}
+            >
+              {traceCollapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronLeft className="h-3.5 w-3.5" />}
+              {traceCollapsed ? "展开过程" : "收起过程"}
+            </button>
             <button
               onClick={onRetry}
               disabled={loading}
@@ -4741,6 +4783,9 @@ function WorkspaceDetail({
   analyzingIssue,
   analyzingPr,
   analyzingRun,
+  issueAnalyzed,
+  prAnalyzed,
+  ciAnalyzed,
   onAnalyzeIssue,
   onAnalyzePr,
   onAnalyzeRun,
@@ -4752,6 +4797,9 @@ function WorkspaceDetail({
   analyzingIssue?: boolean;
   analyzingPr?: boolean;
   analyzingRun?: boolean;
+  issueAnalyzed?: boolean;
+  prAnalyzed?: boolean;
+  ciAnalyzed?: boolean;
   onAnalyzeIssue?: () => void;
   onAnalyzePr?: () => void;
   onAnalyzeRun?: () => void;
@@ -4774,31 +4822,31 @@ function WorkspaceDetail({
           {issue && (
             <button
               onClick={onAnalyzeIssue}
-              disabled={!onAnalyzeIssue || analyzingIssue}
+              disabled={!onAnalyzeIssue}
               className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-white transition hover:bg-teal-700 disabled:opacity-60"
             >
               <ListTodo className="h-3.5 w-3.5" />
-              {analyzingIssue ? "分析中..." : "分析当前 Issue"}
+              {analyzingIssue ? "查看分析进度" : issueAnalyzed ? "查看分析结果" : "分析当前 Issue"}
             </button>
           )}
           {pr && (
             <button
               onClick={onAnalyzePr}
-              disabled={!onAnalyzePr || analyzingPr}
+              disabled={!onAnalyzePr}
               className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-white transition hover:bg-teal-700 disabled:opacity-60"
             >
               <GitPullRequest className="h-3.5 w-3.5" />
-              {analyzingPr ? "分析中..." : "分析当前 PR"}
+              {analyzingPr ? "查看分析进度" : prAnalyzed ? "查看分析结果" : "分析当前 PR"}
             </button>
           )}
           {run && (
             <button
               onClick={onAnalyzeRun}
-              disabled={!onAnalyzeRun || analyzingRun}
+              disabled={!onAnalyzeRun}
               className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-white transition hover:bg-teal-700 disabled:opacity-60"
             >
               <AlertTriangle className="h-3.5 w-3.5" />
-              {analyzingRun ? "排查中..." : "分析当前 CI"}
+              {analyzingRun ? "查看排查进度" : ciAnalyzed ? "查看排查结果" : "分析当前 CI"}
             </button>
           )}
           <button onClick={onClose} className="rounded-md border border-line px-2 py-1 text-xs text-slate-500 transition hover:bg-panel">
