@@ -57,9 +57,8 @@ def ensure_conversation(db: Session, repo_id: uuid.UUID, conversation_id: uuid.U
 
 
 def list_conversations(db: Session, repo_id: uuid.UUID) -> list[Conversation]:
-    ensure_default_conversation(db, repo_id)
-    _backfill_repo_conversation(db, repo_id)
-    db.flush()
+    # GET 会话列表保持纯读：旧数据回填由启动时的 backfill_all_default_conversations 完成，
+    # 避免前端并发轮询多个仓库时，每个列表请求都发起 UPDATE 争抢 SQLite 写锁。
     return (
         db.query(Conversation)
         .filter(Conversation.repo_id == repo_id, Conversation.status == "active")
