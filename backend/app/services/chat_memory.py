@@ -70,6 +70,27 @@ def _tokens(text: str) -> list[str]:
     return re.findall(r"[a-zA-Z0-9_\-\u4e00-\u9fff]+", text.lower())
 
 
+_ISSUE_REFERENCE_RE = re.compile(r"(?i)(?<![a-z0-9_])issue\s*[#＃]?\s*(\d+)(?![a-z0-9_])")
+
+
+def _issue_number_from_query(query: str) -> int | None:
+    match = _ISSUE_REFERENCE_RE.search(query or "")
+    if not match:
+        return None
+    number = int(match.group(1))
+    return number if number > 0 else None
+
+
+def _evidence_score(value: Any) -> float:
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if score != score:
+        return 0.0
+    return max(0.0, min(score, 1.0))
+
+
 def _clip(text: str, limit: int) -> str:
     text = (text or "").strip()
     return text if len(text) <= limit else text[: max(0, limit - 3)].rstrip() + "..."
@@ -494,16 +515,130 @@ class EvidenceStore:
             self._add(repo_id, conversation_id, "agent_run", str(run.id), f"Agent run: {run.route}", f"{run.user_message}\n{run.final_answer}", {"route": run.route})
         self.db.flush()
 
+    # 把数据库中的 Issue 直接投影成完整证据，精确查询时保留标题、正文、状态和标签，避免被片段截断。
+    def _issue_evidence(self, issue: Issue) -> dict[str, Any]:
+        content = "\n".join(
+            filter(
+                None,
+                [
+                    issue.title,
+                    issue.body or "",
+                    f"state: {issue.state}",
+                    f"labels: {', '.join(issue.labels or [])}",
+                ],
+            )
+        )
+        return {
+            "title": f"Issue #{issue.number}: {issue.title}",
+            "source_type": "issue",
+            "source_id": str(issue.id),
+            "snippet": content,
+            "score": 1.0,
+            "metadata": {
+                "number": issue.number,
+                "state": issue.state,
+                "labels": list(issue.labels or []),
+                "exact_match": True,
+            },
+            "retrieval": {"sources": ["issue_reference"]},
+        }
+
+    def _parse_issue_number(self, value: Any) -> int:
+        raw_number = str(value).strip()
+        cleaned = raw_number.lstrip("#＃").strip()
+        if not cleaned.isdigit() or int(cleaned) <= 0:
+            raise ValueError(f"issue_number 无效：{raw_number}")
+        return int(cleaned)
+
+    # 显式引用必须严格限定在当前仓库；不存在或格式错误时抛错，不静默回退到其他 Issue 或普通文档检索。
+    def _resolve_issue_reference(
+        self,
+        repo_id: uuid.UUID | None,
+        *,
+        issue_number: Any = None,
+        issue_id: Any = None,
+    ) -> Issue:
+        if repo_id is None:
+            raise ValueError("按编号或 ID 查询 Issue 需要指定仓库")
+        requested_number = None
+        if issue_number is not None and str(issue_number).strip():
+            requested_number = self._parse_issue_number(issue_number)
+        if issue_id is not None and str(issue_id).strip():
+            raw_issue_id = str(issue_id).strip()
+            try:
+                parsed_id = uuid.UUID(raw_issue_id)
+            except ValueError as exc:
+                raise ValueError(f"issue_id 不是有效的 UUID：{raw_issue_id}") from exc
+            issue = (
+                self.db.query(Issue)
+                .filter(Issue.repo_id == repo_id, Issue.id == parsed_id)
+                .one_or_none()
+            )
+            if issue is None:
+                raise ValueError(f"当前仓库没有 ID 为 {raw_issue_id} 的 Issue，无法返回证据")
+            if requested_number is not None and issue.number != requested_number:
+                raise ValueError(
+                    f"issue_id 与 issue_number 不一致：Issue #{issue.number} 不等于 Issue #{requested_number}"
+                )
+            return issue
+        if requested_number is None:
+            raise ValueError("需要提供 issue_number 或 issue_id")
+        issue = (
+            self.db.query(Issue)
+            .filter(Issue.repo_id == repo_id, Issue.number == requested_number)
+            .one_or_none()
+        )
+        if issue is None:
+            raise ValueError(f"当前仓库没有同步 Issue #{requested_number}，无法返回证据")
+        return issue
+
     # 围绕当前问题查找可用于本轮的证据，同时保持仓库与会话范围。
     # 返回的是适合装配的片段结构，标题、来源、分数和元数据便于下游压缩与追踪。
     # limit 控制证据数量而不是每段文本长度，装配时还要再分配 token 预算。
     # 命中只代表候选相关；实时研发状态或精确代码结论仍应回到数据库/checkout 核对。
-    def search(self, repo_id: uuid.UUID | None, conversation_id: uuid.UUID | None, query: str, limit: int = 5) -> list[dict[str, Any]]:
+    # 支持 issue_number/issue_id 精确查询；普通查询会合并 RAG 与本地 evidence_items，不再因 RAG 满额跳过本地 Issue 证据。
+    def search(
+        self,
+        repo_id: uuid.UUID | None,
+        conversation_id: uuid.UUID | None,
+        query: str,
+        limit: int = 5,
+        *,
+        issue_number: int | str | None = None,
+        issue_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        limit = max(int(limit), 1)
+        has_issue_id = issue_id is not None and bool(str(issue_id).strip())
+        has_issue_number = issue_number is not None and bool(str(issue_number).strip())
+        if has_issue_id or has_issue_number:
+            issue = self._resolve_issue_reference(
+                repo_id,
+                issue_number=issue_number if has_issue_number else None,
+                issue_id=issue_id if has_issue_id else None,
+            )
+            return [self._issue_evidence(issue)][:limit]
+
         query_terms = _tokens(query)
-        if not query_terms:
-            return []
-        results: list[dict[str, Any]] = []  # 本次检索的最终证据，先装 RAG 命中，再用本地词面证据补足
+        entries: list[tuple[float, int, int, dict[str, Any]]] = []  # (排序分, 来源优先级, 顺序, 结果)
         seen: set[tuple[str, str]] = set()  # 已返回的来源类型和来源 ID 组合，防止两条检索路径重复占名额
+        order = 0
+        referenced_number = _issue_number_from_query(query)
+        if repo_id and referenced_number is not None:
+            issue = (
+                self.db.query(Issue)
+                .filter(Issue.repo_id == repo_id, Issue.number == referenced_number)
+                .one_or_none()
+            )
+            if issue is not None:
+                exact = self._issue_evidence(issue)
+                seen.add(("issue", str(issue.id)))
+                entries.append((1.0, 0, order, exact))
+                order += 1
+                if len(entries) >= limit:
+                    return [entry[3] for entry in entries]
+        if not query_terms:
+            return [entry[3] for entry in entries]
+
         if repo_id:
             try:
                 rag_results = search_similar_documents(
@@ -515,25 +650,30 @@ class EvidenceStore:
                 )
             except MilvusUnavailableError:
                 rag_results = []
-            # 逐条转换 RAG 候选为统一的证据形状，并登记去重身份；达到目标条数即可提前返回。
+            # RAG 候选统一转换形状并登记去重；先保留候选，后面与本地证据按相关度合并截断。
             for item in rag_results:
                 key = (str(item.get("source_type") or ""), str(item.get("source_id") or ""))
                 if key in seen:
                     continue
                 seen.add(key)
-                results.append(
-                    {
-                        "title": item.get("title") or "",
-                        "source_type": item.get("source_type") or "",
-                        "source_id": item.get("source_id") or "",
-                        "snippet": item.get("snippet") or "",
-                        "score": item.get("score") or 0,
-                        "metadata": item.get("metadata") or {},
-                        "retrieval": item.get("retrieval") or {},
-                    }
+                entries.append(
+                    (
+                        _evidence_score(item.get("score")),
+                        1,
+                        order,
+                        {
+                            "title": item.get("title") or "",
+                            "source_type": item.get("source_type") or "",
+                            "source_id": item.get("source_id") or "",
+                            "snippet": item.get("snippet") or "",
+                            "score": item.get("score") or 0,
+                            "metadata": item.get("metadata") or {},
+                            "retrieval": item.get("retrieval") or {},
+                        },
+                    )
                 )
-                if len(results) >= limit:
-                    return results
+                order += 1
+
         candidates = (
             self.db.query(EvidenceItem)
             .filter(
@@ -544,39 +684,50 @@ class EvidenceStore:
             .limit(500)
             .all()
         )
-        ranked: list[tuple[int, EvidenceItem]] = []  # 暂存关键词得分与证据对象，评分完成后统一排序
-        # 本地候选需要逐条计分，而不是直接把最近的 500 条都交给模型；已在 RAG 返回的来源跳过。
+        distinct_terms = list(dict.fromkeys(query_terms))
+        ranked: list[tuple[float, int, datetime, EvidenceItem, list[str]]] = []
+        # 本地候选逐条计算词面命中与查询词覆盖率，已由 RAG/精确 Issue 返回的来源跳过。
         for item in candidates:
             key = (item.source_type, item.source_id)
             if key in seen:
                 continue
             haystack = f"{item.title}\n{item.content}".lower()
-            # 这里是词面命中次数之和，只表示排序相关性，不能与向量分或事实置信度等同。
-            score = sum(haystack.count(term) for term in query_terms)
-            if score:
-                ranked.append((score, item))
-        # 优先命中更多查询词的记录，同分时较新的在前，结果顺序与筛选规则保持可解释。
-        ranked.sort(key=lambda pair: (pair[0], pair[1].created_at), reverse=True)
-        # 按排名逐项补入，边补边检查去重和 limit；无需先为所有低排名项生成片段。
-        for score, item in ranked:
+            hits = sum(haystack.count(term) for term in query_terms)
+            if not hits:
+                continue
+            matched_terms = [term for term in distinct_terms if term in haystack]
+            coverage = len(matched_terms) / max(len(distinct_terms), 1)
+            ranked.append((coverage, hits, item.created_at, item, matched_terms))
+        ranked.sort(key=lambda entry: (entry[0], entry[1], entry[2]), reverse=True)
+        for coverage, hits, _created_at, item, matched_terms in ranked:
             key = (item.source_type, item.source_id)
             if key in seen:
                 continue
             seen.add(key)
-            results.append(
-                {
-                    "title": item.title,
-                    "source_type": item.source_type,
-                    "source_id": item.source_id,
-                    "snippet": extract_relevant_snippet(query, item.content, max_tokens=90),
-                    "score": score,
-                    "metadata": item.meta or {},
-                    "retrieval": {"sources": ["evidence_item_keyword"]},
-                }
+            entries.append(
+                (
+                    coverage,
+                    2,
+                    order,
+                    {
+                        "title": item.title,
+                        "source_type": item.source_type,
+                        "source_id": item.source_id,
+                        "snippet": extract_relevant_snippet(query, item.content, max_tokens=90),
+                        "score": round(coverage, 4),
+                        "metadata": item.meta or {},
+                        "retrieval": {
+                            "sources": ["evidence_item_keyword"],
+                            "matched_terms": matched_terms,
+                            "keyword_hits": hits,
+                        },
+                    },
+                )
             )
-            if len(results) >= limit:
-                break
-        return results
+            order += 1
+
+        entries.sort(key=lambda entry: (-entry[0], entry[1], entry[2]))
+        return [entry[3] for entry in entries[:limit]]
 
     def _add(self, repo_id: uuid.UUID | None, conversation_id: uuid.UUID | None, source_type: str, source_id: str, title: str, content: str, meta: dict[str, Any]) -> None:
         if not content.strip():
@@ -1534,11 +1685,33 @@ class MemoryTools:
     # 召回过程同时记录为 RecallEvent，使学员能检查“Agent 究竟查过什么”。
     async def search_evidence(self, input_data: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         query = str(input_data.get("query") or input_data.get("message") or "")
-        results = EvidenceStore(self.db).search(self.repo_id, self.conversation_id, query, limit=int(input_data.get("limit") or 5))
+        limit = int(input_data.get("limit") or 5)
+        issue_number = input_data.get("issue_number")
+        issue_id = input_data.get("issue_id")
+        if isinstance(issue_number, str):
+            issue_number = issue_number.strip() or None
+        if isinstance(issue_id, str):
+            issue_id = issue_id.strip() or None
+        results = EvidenceStore(self.db).search(
+            self.repo_id,
+            self.conversation_id,
+            query,
+            limit=limit,
+            issue_number=issue_number,
+            issue_id=issue_id,
+        )
         answer = "No evidence matched this query." if not results else "\n".join(
             f"- [{item['source_type']}] {item['title']}: {item['snippet']}" for item in results
         )
         citations = [{"type": item["source_type"], "id": item["source_id"], "title": item["title"]} for item in results]
+        tool_arguments: dict[str, Any] = {"query": query}
+        recall_metadata: dict[str, Any] = {"limit": limit}
+        if issue_number is not None:
+            tool_arguments["issue_number"] = issue_number
+            recall_metadata["issue_number"] = issue_number
+        if issue_id is not None:
+            tool_arguments["issue_id"] = issue_id
+            recall_metadata["issue_id"] = issue_id
         record_recall_event(
             self.db,
             repo_id=self.repo_id,
@@ -1549,11 +1722,11 @@ class MemoryTools:
             citations=citations,
             scope="conversation" if self.conversation_id else "project",
             mode="hybrid",
-            metadata={"limit": int(input_data.get("limit") or 5)},
+            metadata=recall_metadata,
         )
         return {
             "route": "memory_search",
-            "tool_calls": [{"tool_name": "search_evidence", "arguments": {"query": query}, "status": "success"}],
+            "tool_calls": [{"tool_name": "search_evidence", "arguments": tool_arguments, "status": "success"}],
             "answer": answer,
             "citations": citations,
             "results": results,

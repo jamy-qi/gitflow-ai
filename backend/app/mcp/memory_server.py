@@ -45,16 +45,19 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "搜索 DevFlow 仓库知识和持久记忆。"
             "当需要回忆历史 Issue/PR、失败 CI、上传知识、项目文档、会话摘要、Agent 运行记录或已批准决策时，优先使用这个工具。"
+            "按 Issue 编号精确查询时传 issue_number（例如 Issue #4 传 4），也可传 issue_id 内部 UUID；显式编号查询会直接返回该 Issue 标题和正文。"
             "当前代码、团队成员和实时状态应使用工作区或结构化工具。"
         ),
         "inputSchema": _json_schema(
             {
-                "query": {"type": "string", "description": "搜索查询"},
+                "query": {"type": "string", "description": "搜索查询；仅传 issue_number 或 issue_id 时可省略"},
+                "issue_number": {"type": "integer", "minimum": 1, "description": "可选 Issue 编号；显式指定时精确返回该 Issue 证据。"},
+                "issue_id": {"type": "string", "description": "可选 Issue 内部 UUID；可与 issue_number 同时提供用于校验。"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "最大结果数"},
                 "repo_id": {"type": "string", "description": "必填仓库 UUID。"},
                 "conversation_id": {"type": "string", "description": "可选 DevFlow 会话 UUID。"},
             },
-            ["query", "repo_id"],
+            ["repo_id"],
         ),
     },
     {
@@ -152,9 +155,25 @@ async def _call_memory_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         # 按已知工具名分派到受控方法，传来的名字不能当 Python 函数名动态执行。
         if name == "devflow_search_evidence":
             query = str(args.get("query") or "").strip()
-            if not query:
-                raise McpError(-32602, "query 为必填项")
-            result = await tools.search_evidence({"query": query, "limit": int(args.get("limit") or 5)}, {})
+            issue_number = args.get("issue_number")
+            issue_id = args.get("issue_id")
+            has_issue_ref = (
+                issue_number is not None and bool(str(issue_number).strip())
+            ) or (issue_id is not None and bool(str(issue_id).strip()))
+            if not query and not has_issue_ref:
+                raise McpError(-32602, "query 或 issue_number/issue_id 至少提供一项")
+            try:
+                result = await tools.search_evidence(
+                    {
+                        "query": query,
+                        "limit": int(args.get("limit") or 5),
+                        "issue_number": issue_number,
+                        "issue_id": issue_id,
+                    },
+                    {},
+                )
+            except ValueError as exc:
+                raise McpError(-32602, str(exc)) from exc
             db.commit()
             return _content(f"仓库：{_repo_label(repo)}\n会话：{conversation.title if conversation else '全局'}\n\n{result.get('answer') or ''}")
 
